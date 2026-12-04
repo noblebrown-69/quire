@@ -1,0 +1,18 @@
+--- a/MonasteryEditor.cpp
++++ b/MonasteryEditor.cpp
+@@ -380,6 +380,15 @@
+     return menu;
+ }
+ 
++/* FORK:quire-pagebreak BEGIN */
++void MonasteryEditor::insertPageBreak()
++{
++    if (!m_isLoaded) return;
++    m_webView->page()->runJavaScript(QStringLiteral("insertPageBreak();"));
++    markDirty();
++}
++/* FORK:quire-pagebreak END */
++
+ void MonasteryEditor::execCommand(const QString &cmd, const QString &value)
+ {
+     if (!m_isLoaded) return;

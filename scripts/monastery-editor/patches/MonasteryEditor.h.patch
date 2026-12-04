@@ -1,0 +1,10 @@
+--- a/MonasteryEditor.h
++++ b/MonasteryEditor.h
+@@ -16,6 +16,7 @@
+     explicit MonasteryEditor(QWidget *parent = nullptr);
+     void execCommand(const QString &cmd, const QString &value = QString());
+     void insertChecklist();
++    void insertPageBreak(); /* FORK:quire-pagebreak */
+     void insertTable(int rows, int cols, bool withHeader);
+     void tableOperation(const QString &op, const std::function<void(bool ok)> &callback = nullptr);
+     QString getHtml();

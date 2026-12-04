@@ -1,0 +1,605 @@
+--- a/DocumentIo.cpp
++++ b/DocumentIo.cpp
+@@ -43,7 +43,7 @@
+ };
+ 
+ struct Block {
+-    enum Type { Paragraph, H1, H2, H3, CheckOpen, CheckDone, Table };
++    enum Type { Paragraph, H1, H2, H3, CheckOpen, CheckDone, Table, PageBreak, Title, Author, SceneBreak };
+     Type type = Paragraph;
+     QVector<InlineRun> runs;
+     QVector<TableRow> rows;
+@@ -422,7 +422,7 @@
+ {
+     flushRun(runs, buf, st);
+     tidyRuns(runs);
+-    if (runs.isEmpty() && type != Block::CheckOpen && type != Block::CheckDone)
++    if (runs.isEmpty() && type != Block::CheckOpen && type != Block::CheckDone && type != Block::PageBreak)
+         return;
+     Block b;
+     b.type = type;
+@@ -725,6 +725,155 @@
+     return blocks;
+ }
+ 
++bool classHas(const QString &cls, const QString &token)
++{
++    const QStringList parts = cls.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
++    for (const QString &p : parts) {
++        if (p.compare(token, Qt::CaseInsensitive) == 0)
++            return true;
++    }
++    return false;
++}
++
++void flattenTableToParagraphs(QVector<Block> &blocks, const Block &table)
++{
++    for (const TableRow &row : table.rows) {
++        for (const TableCell &cell : row.cells) {
++            if (runsToPlain(cell.runs).isEmpty())
++                continue;
++            Block p;
++            p.type = Block::Paragraph;
++            p.runs = cell.runs;
++            blocks.append(p);
++        }
++    }
++}
++
++QVector<Block> parseKindleHtmlBlocks(QString html)
++{
++    html = extractBody(html);
++    QVector<Block> blocks;
++    QVector<InlineRun> runs;
++    QString buf;
++    InlineState st;
++    QVector<InlineState> stack;
++    Block::Type type = Block::Paragraph;
++    bool skip = false;
++    int i = 0;
++    const int n = html.size();
++    while (i < n) {
++        if (html.at(i) != QLatin1Char('<')) {
++            int j = html.indexOf(QLatin1Char('<'), i);
++            if (j < 0)
++                j = n;
++            if (!skip)
++                buf += decodeEntities(html.mid(i, j - i));
++            i = j;
++            continue;
++        }
++        if (html.mid(i, 4) == QLatin1String("<!--")) {
++            const int end = html.indexOf(QStringLiteral("-->"), i + 4);
++            i = (end < 0) ? n : end + 3;
++            continue;
++        }
++        const int gt = html.indexOf(QLatin1Char('>'), i + 1);
++        if (gt < 0)
++            break;
++        const QString raw = html.mid(i + 1, gt - i - 1);
++        const QString name = tagNameOf(raw);
++        const bool closing = tagIsClose(raw);
++        i = gt + 1;
++
++        if (name == QLatin1String("script") || name == QLatin1String("style")) {
++            skip = !closing;
++            continue;
++        }
++        if (skip)
++            continue;
++
++        const QString cls = attrValue(raw, QStringLiteral("class"));
++        if (!closing && (classHas(cls, QStringLiteral("pagebreak"))
++                          || classHas(cls, QStringLiteral("page-break")))) {
++            flushBlock(blocks, runs, buf, st, type);
++            Block b;
++            b.type = Block::PageBreak;
++            blocks.append(b);
++            type = Block::Paragraph;
++            continue;
++        }
++
++        if (name == QLatin1String("table")) {
++            if (!closing) {
++                flushBlock(blocks, runs, buf, st, type);
++                type = Block::Paragraph;
++                const int end = findCloseTag(html, i, QStringLiteral("</table>"));
++                const QString inner = (end < 0) ? html.mid(i) : html.mid(i, end - i);
++                flattenTableToParagraphs(blocks, parseHtmlTable(inner));
++                i = (end < 0) ? n : end + 8;
++            }
++            continue;
++        }
++        if (name == QLatin1String("br")) {
++            buf += QLatin1Char(' ');
++            continue;
++        }
++        if (name == QLatin1String("b") || name == QLatin1String("strong")) {
++            flushRun(runs, buf, st);
++            st.bold = !closing;
++            continue;
++        }
++        if (name == QLatin1String("i") || name == QLatin1String("em")) {
++            flushRun(runs, buf, st);
++            st.italic = !closing;
++            continue;
++        }
++        if (name == QLatin1String("span") || name == QLatin1String("font")) {
++            if (closing) {
++                flushRun(runs, buf, st);
++                if (!stack.isEmpty())
++                    st = stack.takeLast();
++            } else {
++                flushRun(runs, buf, st);
++                stack.append(st);
++                const QString style = attrValue(raw, QStringLiteral("style"));
++                if (!style.isEmpty())
++                    applyCssStyle(style, st);
++                const QString face = attrValue(raw, QStringLiteral("face"));
++                if (!face.isEmpty())
++                    st.fontFamily = face.trimmed();
++            }
++            continue;
++        }
++        if (name == QLatin1String("h1") || name == QLatin1String("h2") || name == QLatin1String("h3")
++            || name == QLatin1String("h4") || name == QLatin1String("h5") || name == QLatin1String("h6")
++            || name == QLatin1String("p") || name == QLatin1String("div")
++            || name == QLatin1String("li") || name == QLatin1String("ul") || name == QLatin1String("ol")) {
++            if (closing) {
++                flushBlock(blocks, runs, buf, st, type);
++                type = Block::Paragraph;
++            } else {
++                flushBlock(blocks, runs, buf, st, type);
++                if (name == QLatin1String("h1"))
++                    type = Block::H1;
++                else if (classHas(cls, QStringLiteral("kindle-title")))
++                    type = Block::Title;
++                else if (classHas(cls, QStringLiteral("kindle-author")))
++                    type = Block::Author;
++                else if (classHas(cls, QStringLiteral("scenebreak"))
++                         || classHas(cls, QStringLiteral("scene-break")))
++                    type = Block::SceneBreak;
++                else
++                    type = Block::Paragraph;
++            }
++            continue;
++        }
++        Q_UNUSED(tagSelfClose(raw, name));
++    }
++    flushBlock(blocks, runs, buf, st, type);
++    return blocks;
++}
++
++
+ QString blocksToHtml(const QVector<Block> &blocks)
+ {
+     QString out;
+@@ -1010,6 +1159,106 @@
+            + body + QStringLiteral("</w:body></w:document>");
+ }
+ 
++bool isKindleSceneBreakPlain(const QString &plain)
++{
++    const QString t = plain.trimmed();
++    return t == QLatin1String(">>--->")
++        || t == QLatin1String("#")
++        || t == QLatin1String("***")
++        || t == QLatin1String("* * *")
++        || t == QLatin1String("•••")
++        || t == QString::fromUtf8("• • •");
++}
++
++QVector<InlineRun> kindleStripRunFonts(QVector<InlineRun> runs)
++{
++    for (InlineRun &r : runs) {
++        r.fontFamily.clear();
++        r.fontSizePt.clear();
++    }
++    return runs;
++}
++
++QString kindleDocumentXml(const QVector<Block> &blocks)
++{
++    QString body;
++    bool lastWasBreak = false;
++    for (const Block &b : blocks) {
++        if (b.type == Block::PageBreak) {
++            if (lastWasBreak || body.isEmpty())
++                continue;
++            body += QStringLiteral("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
++            lastWasBreak = true;
++            continue;
++        }
++        QVector<InlineRun> runs = kindleStripRunFonts(b.runs);
++        if (b.type == Block::H1) {
++            if (runsToPlain(runs).isEmpty())
++                continue;
++            body += paragraphWml(QStringLiteral("Heading1"), runs);
++            lastWasBreak = false;
++            continue;
++        }
++        if (b.type == Block::Title) {
++            if (runsToPlain(runs).isEmpty())
++                continue;
++            body += paragraphWml(QStringLiteral("Title"), runs);
++            lastWasBreak = false;
++            continue;
++        }
++        if (b.type == Block::Author) {
++            if (runsToPlain(runs).isEmpty())
++                continue;
++            body += paragraphWml(QStringLiteral("Author"), runs);
++            lastWasBreak = false;
++            continue;
++        }
++        {
++            const QString plain = runsToPlain(runs);
++            if (b.type == Block::SceneBreak || isKindleSceneBreakPlain(plain)) {
++                InlineRun hash;
++                hash.text = QStringLiteral("#");
++                runs = {hash};
++                body += paragraphWml(QStringLiteral("SceneBreak"), runs);
++                lastWasBreak = false;
++                continue;
++            }
++        }
++        if (b.type == Block::Table) {
++            for (const TableRow &row : b.rows) {
++                for (const TableCell &cell : row.cells) {
++                    QVector<InlineRun> cr = kindleStripRunFonts(cell.runs);
++                    if (runsToPlain(cr).isEmpty())
++                        continue;
++                    body += paragraphWml(QStringLiteral("Normal"), cr);
++                    lastWasBreak = false;
++                }
++            }
++            continue;
++        }
++        if (runsToPlain(runs).isEmpty())
++            continue;
++        body += paragraphWml(QStringLiteral("Normal"), runs);
++        lastWasBreak = false;
++    }
++    if (body.isEmpty())
++        body = QStringLiteral("<w:p/>");
++    body += QStringLiteral(
++        "<w:sectPr>"
++        "<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\""
++        " w:header=\"0\" w:footer=\"0\" w:gutter=\"0\"/>"
++        "</w:sectPr>");
++
++    return QStringLiteral(
++               "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
++               "<w:document"
++               " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
++               " xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
++               "<w:body>")
++           + body + QStringLiteral("</w:body></w:document>");
++}
++
++
+ const char *kContentTypes =
+     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+     "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+@@ -1082,6 +1331,97 @@
+     "<w:name w:val=\"Default Paragraph Font\"/><w:semiHidden/><w:unhideWhenUsed/>"
+     "</w:style>"
+     "</w:styles>";
++
++const char *kKindleStyles =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
++    "<w:styles xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
++    " xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
++    "<w:docDefaults>"
++    "<w:rPrDefault><w:rPr>"
++    "<w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>"
++    "<w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/>"
++    "<w:color w:val=\"000000\"/>"
++    "<w:lang w:val=\"en-US\"/>"
++    "</w:rPr></w:rPrDefault>"
++    "<w:pPrDefault><w:pPr>"
++    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>"
++    "</w:pPr></w:pPrDefault>"
++    "</w:docDefaults>"
++    "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">"
++    "<w:name w:val=\"Normal\"/><w:qFormat/>"
++    "<w:pPr>"
++    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>"
++    "<w:ind w:firstLine=\"288\"/>"
++    "</w:pPr>"
++    "<w:rPr>"
++    "<w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>"
++    "<w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/>"
++    "<w:color w:val=\"000000\"/>"
++    "</w:rPr>"
++    "</w:style>"
++    "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\">"
++    "<w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
++    "<w:uiPriority w:val=\"9\"/><w:qFormat/>"
++    "<w:pPr>"
++    "<w:keepNext/>"
++    "<w:spacing w:before=\"0\" w:after=\"240\" w:line=\"240\" w:lineRule=\"auto\"/>"
++    "<w:ind w:firstLine=\"0\"/>"
++    "<w:jc w:val=\"center\"/>"
++    "<w:outlineLvl w:val=\"0\"/>"
++    "</w:pPr>"
++    "<w:rPr>"
++    "<w:b/>"
++    "<w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>"
++    "<w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/>"
++    "<w:color w:val=\"000000\"/>"
++    "</w:rPr>"
++    "</w:style>"
++    "<w:style w:type=\"paragraph\" w:styleId=\"Title\">"
++    "<w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
++    "<w:qFormat/>"
++    "<w:pPr>"
++    "<w:spacing w:before=\"0\" w:after=\"200\" w:line=\"240\" w:lineRule=\"auto\"/>"
++    "<w:ind w:firstLine=\"0\"/>"
++    "<w:jc w:val=\"center\"/>"
++    "</w:pPr>"
++    "<w:rPr>"
++    "<w:b/>"
++    "<w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>"
++    "<w:sz w:val=\"36\"/><w:szCs w:val=\"36\"/>"
++    "<w:color w:val=\"000000\"/>"
++    "</w:rPr>"
++    "</w:style>"
++    "<w:style w:type=\"paragraph\" w:styleId=\"Author\">"
++    "<w:name w:val=\"Author\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
++    "<w:pPr>"
++    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/>"
++    "<w:ind w:firstLine=\"0\"/>"
++    "<w:jc w:val=\"center\"/>"
++    "</w:pPr>"
++    "<w:rPr>"
++    "<w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>"
++    "<w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/>"
++    "<w:color w:val=\"000000\"/>"
++    "</w:rPr>"
++    "</w:style>"
++    "<w:style w:type=\"paragraph\" w:styleId=\"SceneBreak\">"
++    "<w:name w:val=\"Scene Break\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
++    "<w:pPr>"
++    "<w:spacing w:before=\"200\" w:after=\"200\" w:line=\"240\" w:lineRule=\"auto\"/>"
++    "<w:ind w:firstLine=\"0\"/>"
++    "<w:jc w:val=\"center\"/>"
++    "</w:pPr>"
++    "<w:rPr>"
++    "<w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>"
++    "<w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/>"
++    "<w:color w:val=\"000000\"/>"
++    "</w:rPr>"
++    "</w:style>"
++    "<w:style w:type=\"character\" w:default=\"1\" w:styleId=\"DefaultParagraphFont\">"
++    "<w:name w:val=\"Default Paragraph Font\"/><w:semiHidden/><w:unhideWhenUsed/>"
++    "</w:style>"
++    "</w:styles>";
++
+ bool addZipEntry(zipFile zf, const char *name, const QByteArray &data)
+ {
+     zip_fileinfo zi;
+@@ -1699,6 +2039,110 @@
+     return true;
+ }
+ 
++bool writeDocxArchive(const QString &path, const QByteArray &documentXml,
++                      const QByteArray &stylesXml, QString *error)
++{
++    // Atomic (Monastery 2.1.0): shared by htmlToDocx and htmlToKindleDocx.
++    QDir().mkpath(QFileInfo(path).absolutePath());
++    // Never delete the destination before the new DOCX is fully written and validated.
++    // Resolve symlinks (including dangling symlinks) to the target path so symlinks are
++    // preserved, refuse to overwrite read-only files, write to a sibling temp file in the
++    // target's directory, preserve permissions, fsync temp file, verify health, atomically
++    // rename, and best-effort fsync the parent directory (warning on failure).
++    QString targetPath;
++    if (!resolveSaveTarget(path, &targetPath, error))
++        return false;
++    const QFileInfo fi(targetPath);
++    if (fi.exists() && !fi.isWritable()) {
++        if (error)
++            *error = QStringLiteral("Destination file is read-only: ") + targetPath;
++        return false;
++    }
++    const QString dirPath = fi.absolutePath();
++    const QString tmpPath = dirPath + QStringLiteral("/.") + fi.fileName()
++        + QStringLiteral(".monastery-%1-%2.tmp")
++              .arg(QCoreApplication::applicationPid())
++              .arg(QRandomGenerator::global()->generate());
++    const QByteArray tmpLocal = QFile::encodeName(tmpPath);
++    const QByteArray dstLocal = QFile::encodeName(targetPath);
++
++    struct stat origStat {};
++    const bool hadOrig = (::stat(dstLocal.constData(), &origStat) == 0);
++
++    zipFile zf = zipOpen(tmpLocal.constData(), APPEND_STATUS_CREATE);
++    if (!zf) {
++        if (error)
++            *error = QStringLiteral("Could not create temporary docx: ") + tmpPath;
++        return false;
++    }
++    bool ok = addZipEntry(zf, "[Content_Types].xml", QByteArray(kContentTypes))
++              && addZipEntry(zf, "_rels/.rels", QByteArray(kRels))
++              && addZipEntry(zf, "word/document.xml", documentXml)
++              && addZipEntry(zf, "word/_rels/document.xml.rels", QByteArray(kDocRels))
++              && addZipEntry(zf, "word/styles.xml", stylesXml);
++    if (zipClose(zf, nullptr) != ZIP_OK)
++        ok = false;
++    if (!ok) {
++        QFile::remove(tmpPath);
++        if (error)
++            *error = QStringLiteral("Could not write docx parts: ") + targetPath;
++        return false;
++    }
++
++    if (hadOrig) {
++        if (::chmod(tmpLocal.constData(), origStat.st_mode & 07777) != 0) {
++            const int savedErr = errno;
++            QFile::remove(tmpPath);
++            if (error)
++                *error = QStringLiteral("Could not preserve permissions on ") + targetPath
++                         + QStringLiteral(": ") + QString::fromLocal8Bit(std::strerror(savedErr));
++            return false;
++        }
++    }
++
++    // Flush temp file to disk and verify fsync succeeded before atomic replace
++    const int fd = ::open(tmpLocal.constData(), O_RDONLY);
++    if (fd < 0) {
++        const int savedErr = errno;
++        QFile::remove(tmpPath);
++        if (error)
++            *error = QStringLiteral("Could not open temp docx for fsync: ")
++                     + QString::fromLocal8Bit(std::strerror(savedErr));
++        return false;
++    }
++    const int fsyncRc = ::fsync(fd);
++    const int fsyncErr = errno;
++    ::close(fd);
++    if (fsyncRc != 0) {
++        QFile::remove(tmpPath);
++        if (error)
++            *error = QStringLiteral("fsync failed on temp docx: ")
++                     + QString::fromLocal8Bit(std::strerror(fsyncErr));
++        return false;
++    }
++
++    QString health;
++    if (!DocumentIo::docxLooksHealthy(tmpPath, &health)) {
++        QFile::remove(tmpPath);
++        if (error)
++            *error = health;
++        return false;
++    }
++
++    if (::rename(tmpLocal.constData(), dstLocal.constData()) != 0) {
++        const int savedErr = errno;
++        QFile::remove(tmpPath);
++        if (error)
++            *error = QStringLiteral("Could not atomically replace docx: ") + targetPath
++                     + QStringLiteral(": ") + QString::fromLocal8Bit(std::strerror(savedErr));
++        return false;
++    }
++
++    warnFsyncParentDir(targetPath);
++    return true;
++}
++
++
+ } // namespace
+ 
+ QString DocumentIo::detectFormatName(const QString &path)
+@@ -1863,105 +2307,17 @@
+ bool DocumentIo::htmlToDocx(const QString &path, const QString &html, QString *error)
+ {
+     const QVector<Block> blocks = parseHtmlBlocks(html);
+-    const QByteArray documentXml = blocksToDocumentXml(blocks).toUtf8();
+-
+-    // Never delete the destination before the new DOCX is fully written and validated.
+-    // Resolve symlinks (including dangling symlinks) to the target path so symlinks are
+-    // preserved, refuse to overwrite read-only files, write to a sibling temp file in the
+-    // target's directory, preserve permissions, fsync temp file, verify health, atomically
+-    // rename, and best-effort fsync the parent directory (warning on failure).
+-    QString targetPath;
+-    if (!resolveSaveTarget(path, &targetPath, error))
+-        return false;
+-    const QFileInfo fi(targetPath);
+-    if (fi.exists() && !fi.isWritable()) {
+-        if (error)
+-            *error = QStringLiteral("Destination file is read-only: ") + targetPath;
+-        return false;
+-    }
+-    const QString dirPath = fi.absolutePath();
+-    const QString tmpPath = dirPath + QStringLiteral("/.") + fi.fileName()
+-        + QStringLiteral(".monastery-%1-%2.tmp")
+-              .arg(QCoreApplication::applicationPid())
+-              .arg(QRandomGenerator::global()->generate());
+-    const QByteArray tmpLocal = QFile::encodeName(tmpPath);
+-    const QByteArray dstLocal = QFile::encodeName(targetPath);
+-
+-    struct stat origStat {};
+-    const bool hadOrig = (::stat(dstLocal.constData(), &origStat) == 0);
+-
+-    zipFile zf = zipOpen(tmpLocal.constData(), APPEND_STATUS_CREATE);
+-    if (!zf) {
+-        if (error)
+-            *error = QStringLiteral("Could not create temporary docx: ") + tmpPath;
+-        return false;
+-    }
+-    bool ok = addZipEntry(zf, "[Content_Types].xml", QByteArray(kContentTypes))
+-              && addZipEntry(zf, "_rels/.rels", QByteArray(kRels))
+-              && addZipEntry(zf, "word/document.xml", documentXml)
+-              && addZipEntry(zf, "word/_rels/document.xml.rels", QByteArray(kDocRels))
+-              && addZipEntry(zf, "word/styles.xml", QByteArray(kStyles));
+-    if (zipClose(zf, nullptr) != ZIP_OK)
+-        ok = false;
+-    if (!ok) {
+-        QFile::remove(tmpPath);
+-        if (error)
+-            *error = QStringLiteral("Could not write docx parts: ") + targetPath;
+-        return false;
+-    }
+-
+-    if (hadOrig) {
+-        if (::chmod(tmpLocal.constData(), origStat.st_mode & 07777) != 0) {
+-            const int savedErr = errno;
+-            QFile::remove(tmpPath);
+-            if (error)
+-                *error = QStringLiteral("Could not preserve permissions on ") + targetPath
+-                         + QStringLiteral(": ") + QString::fromLocal8Bit(std::strerror(savedErr));
+-            return false;
+-        }
+-    }
++    return writeDocxArchive(path, blocksToDocumentXml(blocks).toUtf8(), QByteArray(kStyles), error);
++}
+ 
+-    // Flush temp file to disk and verify fsync succeeded before atomic replace
+-    const int fd = ::open(tmpLocal.constData(), O_RDONLY);
+-    if (fd < 0) {
+-        const int savedErr = errno;
+-        QFile::remove(tmpPath);
+-        if (error)
+-            *error = QStringLiteral("Could not open temp docx for fsync: ")
+-                     + QString::fromLocal8Bit(std::strerror(savedErr));
+-        return false;
+-    }
+-    const int fsyncRc = ::fsync(fd);
+-    const int fsyncErr = errno;
+-    ::close(fd);
+-    if (fsyncRc != 0) {
+-        QFile::remove(tmpPath);
+-        if (error)
+-            *error = QStringLiteral("fsync failed on temp docx: ")
+-                     + QString::fromLocal8Bit(std::strerror(fsyncErr));
+-        return false;
+-    }
+ 
+-    QString health;
+-    if (!DocumentIo::docxLooksHealthy(tmpPath, &health)) {
+-        QFile::remove(tmpPath);
+-        if (error)
+-            *error = health;
+-        return false;
+-    }
++bool DocumentIo::htmlToKindleDocx(const QString &path, const QString &html, QString *error)
++{
++    const QVector<Block> blocks = parseKindleHtmlBlocks(html);
++    return writeDocxArchive(path, kindleDocumentXml(blocks).toUtf8(), QByteArray(kKindleStyles), error);
++}
+ 
+-    if (::rename(tmpLocal.constData(), dstLocal.constData()) != 0) {
+-        const int savedErr = errno;
+-        QFile::remove(tmpPath);
+-        if (error)
+-            *error = QStringLiteral("Could not atomically replace docx: ") + targetPath
+-                     + QStringLiteral(": ") + QString::fromLocal8Bit(std::strerror(savedErr));
+-        return false;
+-    }
+ 
+-    warnFsyncParentDir(targetPath);
+-    return true;
+-}
+ 
+ bool DocumentIo::writeTextAtomic(const QString &path, const QByteArray &data, QString *error)
+ {
