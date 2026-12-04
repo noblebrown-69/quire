@@ -57,6 +57,9 @@ private slots:
     void onFind();
     void onFindNext();
     void onFindPrevious();
+    void onReplaceInScene();
+    void onReplaceAllInScene();
+    void onShowReplace();
     void onRenameItem();
     void onDeleteItem();
     void onMoveUp();
@@ -238,6 +241,9 @@ private:
     QDialog *m_findDialog = nullptr;
     QLineEdit *m_findEdit = nullptr;
     QCheckBox *m_findManuscriptCheck = nullptr;
+    QLineEdit *m_replaceEdit = nullptr;
+    QLabel *m_replaceStatus = nullptr;
+    QAction *m_replaceAction = nullptr;
     QString m_findNeedle;
     QString m_findScene;
     bool m_findHadHit = false;

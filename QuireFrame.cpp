@@ -80,7 +80,11 @@
 
 namespace {
 
-const QString kQuireVersion = QStringLiteral("0.3.30");
+#ifndef QUIRE_VERSION
+#define QUIRE_VERSION "0.3.33"
+#endif
+// Follows the CMake project version (informational only; nothing reads it back from quire.json).
+const QString kQuireVersion = QStringLiteral(QUIRE_VERSION);
 
 QString canonicalOrAbs(const QString &path)
 {
@@ -875,11 +879,8 @@ QString buildPaperbackPdfHtml(const QString &bookTitle,
 
 bool writeTextFilePath(const QString &path, const QString &text)
 {
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
-        return false;
-    const QByteArray bytes = text.toUtf8();
-    return f.write(bytes) == bytes.size();
+    QString err;
+    return DocumentIo::writeTextAtomic(path, text.toUtf8(), &err);
 }
 
 bool printWebEnginePdf(QWebEnginePage *page, const QString &pdfPath,
@@ -1580,6 +1581,12 @@ void QuireFrame::createActions()
     connect(m_findAction, &QAction::triggered, this, &QuireFrame::onFind);
     addAction(m_findAction);
 
+    m_replaceAction = new QAction(QStringLiteral("&Replace in Scene…"), this);
+    m_replaceAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+H")));
+    m_replaceAction->setShortcutContext(Qt::ApplicationShortcut);
+    connect(m_replaceAction, &QAction::triggered, this, &QuireFrame::onShowReplace);
+    addAction(m_replaceAction);
+
     m_pageBreakAction = new QAction(QStringLiteral("Insert Page &Break"), this);
     connect(m_pageBreakAction, &QAction::triggered, this, [this]() {
         if (m_editor)
@@ -1705,6 +1712,7 @@ void QuireFrame::createMenus()
     editMenu->addAction(m_pasteAction);
     editMenu->addSeparator();
     editMenu->addAction(m_findAction);
+    editMenu->addAction(m_replaceAction);
     editMenu->addSeparator();
     editMenu->addAction(m_boldAction);
     editMenu->addAction(m_italicAction);
@@ -1880,11 +1888,13 @@ bool QuireFrame::writeTextFile(const QString &path, const QString &text) const
 {
     QFileInfo info(path);
     QDir().mkpath(info.absolutePath());
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+    QString err;
+    if (!DocumentIo::writeTextAtomic(path, text.toUtf8(), &err)) {
+        if (!err.isEmpty())
+            qWarning("Quire: save failed for %s: %s", qPrintable(path), qPrintable(err));
         return false;
-    const QByteArray bytes = text.toUtf8();
-    return f.write(bytes) == bytes.size();
+    }
+    return true;
 }
 
 QString QuireFrame::readTextFile(const QString &path) const
@@ -2930,6 +2940,7 @@ int QuireFrame::runHeadlessCompile(const QString &projectDir)
     if (!compiled && err.isEmpty())
         std::fprintf(stdout, "compile-error: compileToDisk failed\n");
 
+    std::fprintf(stdout, "version: %s\n", qPrintable(QCoreApplication::applicationVersion()));
     std::fprintf(stdout, "compiled: epub=%s xhtml=%s pdf=%s heading1:%d\n",
                  epubOk ? "ok" : "fail",
                  xhtmlOk ? "ok" : "fail",
@@ -3177,6 +3188,7 @@ void QuireFrame::runListenProof()
     std::fprintf(stdout, "heading1: %d  heading2: %d\n", h1, h2);
     if (!err.isEmpty())
         std::fprintf(stdout, "compile-error: %s\n", qPrintable(err));
+    std::fprintf(stdout, "version: %s\n", qPrintable(QCoreApplication::applicationVersion()));
     std::fprintf(stdout, "health: %s\n", ok ? "ok" : "fail");
     std::fflush(stdout);
 
@@ -4645,6 +4657,21 @@ void QuireFrame::setupFindDialog()
     buttons->addWidget(closeBtn);
     layout->addLayout(buttons);
 
+    // Replace works on the current scene only (Find stays manuscript-wide).
+    layout->addWidget(new QLabel(QStringLiteral("Replace in this scene with:"), m_findDialog));
+    m_replaceEdit = new QLineEdit(m_findDialog);
+    layout->addWidget(m_replaceEdit);
+    auto *repButtons = new QHBoxLayout;
+    auto *repBtn = new QPushButton(QStringLiteral("Replace"), m_findDialog);
+    auto *repAllBtn = new QPushButton(QStringLiteral("Replace All in Scene"), m_findDialog);
+    repButtons->addWidget(repBtn);
+    repButtons->addWidget(repAllBtn);
+    layout->addLayout(repButtons);
+    m_replaceStatus = new QLabel(m_findDialog);
+    layout->addWidget(m_replaceStatus);
+    connect(repBtn, &QPushButton::clicked, this, &QuireFrame::onReplaceInScene);
+    connect(repAllBtn, &QPushButton::clicked, this, &QuireFrame::onReplaceAllInScene);
+
     connect(nextBtn, &QPushButton::clicked, this, &QuireFrame::onFindNext);
     connect(prevBtn, &QPushButton::clicked, this, &QuireFrame::onFindPrevious);
     connect(closeBtn, &QPushButton::clicked, m_findDialog, &QDialog::hide);
@@ -4744,6 +4771,47 @@ void QuireFrame::onFind()
     m_findDialog->raise();
     m_findEdit->setFocus();
     m_findEdit->selectAll();
+}
+
+void QuireFrame::onShowReplace()
+{
+    onFind();
+    if (m_replaceEdit)
+        m_replaceEdit->setFocus();
+}
+
+void QuireFrame::onReplaceInScene()
+{
+    if (!m_findEdit || !m_replaceEdit || !m_editor)
+        return;
+    const QString needle = m_findEdit->text();
+    if (needle.isEmpty())
+        return;
+    m_editor->replaceCurrent(needle, m_replaceEdit->text(), false,
+                             [this, guard = QPointer<QuireFrame>(this)](int replaced, int remaining, int) {
+        if (!guard || !m_replaceStatus)
+            return;
+        m_replaceStatus->setText(replaced > 0
+            ? QStringLiteral("Replaced 1; %1 left in this scene").arg(remaining)
+            : QStringLiteral("Not found in this scene"));
+    });
+}
+
+void QuireFrame::onReplaceAllInScene()
+{
+    if (!m_findEdit || !m_replaceEdit || !m_editor)
+        return;
+    const QString needle = m_findEdit->text();
+    if (needle.isEmpty())
+        return;
+    m_editor->replaceAll(needle, m_replaceEdit->text(), false,
+                         [this, guard = QPointer<QuireFrame>(this)](int replaced) {
+        if (!guard || !m_replaceStatus)
+            return;
+        m_replaceStatus->setText(replaced > 0
+            ? QStringLiteral("Replaced %1 in this scene (one undo step)").arg(replaced)
+            : QStringLiteral("Not found in this scene"));
+    });
 }
 
 void QuireFrame::onFindNext()
