@@ -1,3 +1,6 @@
+#ifndef QUIRE_VERSION
+#define QUIRE_VERSION "0.3.33"
+#endif
 #include <QApplication>
 #include <QCoreApplication>
 #include <QFile>
@@ -304,7 +307,7 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
     setupBundledFonts();
     app.setApplicationName(QStringLiteral("Quire"));
-    app.setApplicationVersion(QStringLiteral("0.3.32"));
+    app.setApplicationVersion(QStringLiteral(QUIRE_VERSION));
     app.setOrganizationName(QStringLiteral("Sociopathletic"));
     app.setOrganizationDomain(QStringLiteral("sociopathletic.com"));
 
