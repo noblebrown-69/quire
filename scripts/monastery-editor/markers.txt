@@ -1,0 +1,14 @@
+# file<TAB>required marker (fork hooks a sync must never drop)
+editor.html	/* FORK:quire-gelasio BEGIN */
+editor.html	function normalizePageBreaks(ed)
+editor.html	function insertPageBreak()
+editor.html	normalizePageBreaks(ed); /* FORK:quire-pagebreak */
+editor.html	FORK:quire-pagebreak BEGIN: Enter on a page break
+editor.html	_pushSnapshotUndo(
+MonasteryEditor.cpp	void MonasteryEditor::insertPageBreak()
+MonasteryEditor.h	void insertPageBreak();
+DocumentIo.h	htmlToKindleDocx
+DocumentIo.cpp	bool DocumentIo::htmlToKindleDocx
+DocumentIo.cpp	bool writeDocxArchive(
+DocumentIo.cpp	::rename(tmpLocal.constData(), dstLocal.constData())
+Theme.cpp	t.uiFont = QStringLiteral("Gelasio");

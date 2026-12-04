@@ -1,3 +1,6 @@
+#ifndef QUIRE_VERSION
+#define QUIRE_VERSION "0.3.33"
+#endif
 #include <QApplication>
 #include <QCoreApplication>
 #include <QFile>
@@ -99,6 +102,7 @@ static void setupBundledFonts()
             xml += "<?xml version=\"1.0\"?>\n";
             xml += "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n";
             xml += "<fontconfig>\n";
+            xml += "  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>\n";
             xml += "  <dir>" + fontDir.toUtf8() + "</dir>\n";
             xml += "  <alias binding=\"same\">\n";
             xml += "    <family>Georgia</family>\n";
@@ -213,8 +217,32 @@ static void ensureSpellcheckDictionariesPath(int argc, char *argv[])
     }
 }
 
+// lite: low-RAM QtWebEngine defaults (Qt 6.4 / Chromium 102). Disable with
+// --full or QUIRE_FULL=1 (or WEBENGINE_FULL=1). Flags already present are not duplicated.
+static void applyLiteWebEngineFlags(int argc, char *argv[])
+{
+    for (int i = 1; i < argc; ++i)
+        if (qstrcmp(argv[i], "--full") == 0)
+            return;
+    if (qEnvironmentVariableIntValue("QUIRE_FULL") || qEnvironmentVariableIntValue("WEBENGINE_FULL"))
+        return;
+    QByteArray flags = qgetenv("QTWEBENGINE_CHROMIUM_FLAGS");
+    const char *lite[] = {
+        "--renderer-process-limit=1",
+        "--disable-background-networking",
+        "--js-flags=--max-old-space-size=128",
+    };
+    for (const char *f : lite) {
+        const QByteArray key = QByteArray(f).split('=').first();
+        if (!flags.contains(key))
+            flags += (flags.isEmpty() ? "" : " ") + QByteArray(f);
+    }
+    qputenv("QTWEBENGINE_CHROMIUM_FLAGS", flags);
+}
+
 int main(int argc, char *argv[])
 {
+    applyLiteWebEngineFlags(argc, argv);
     bool listen = false;
     bool importScriv = false;
     bool compileOneShot = false;
@@ -279,7 +307,7 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
     setupBundledFonts();
     app.setApplicationName(QStringLiteral("Quire"));
-    app.setApplicationVersion(QStringLiteral("0.3.31"));
+    app.setApplicationVersion(QStringLiteral(QUIRE_VERSION));
     app.setOrganizationName(QStringLiteral("Sociopathletic"));
     app.setOrganizationDomain(QStringLiteral("sociopathletic.com"));
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(Quire VERSION 0.3.31 LANGUAGES CXX)
+project(Quire VERSION 0.3.33 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,7 @@ qt_add_executable(Quire
 )
 
 target_sources(Quire PRIVATE resources.qrc)
+target_compile_definitions(Quire PRIVATE QUIRE_VERSION="${PROJECT_VERSION}")
 
 find_library(MINIZIP_LIBRARY minizip HINTS "$ENV{HOME}/.local/opt/qt6-webengine/usr/lib/x86_64-linux-gnu")
 find_library(ZLIB_LIBRARY z)

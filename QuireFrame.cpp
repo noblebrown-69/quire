@@ -1,3 +1,5 @@
+#include <memory>
+#include <QPointer>
 #include "QuireFrame.h"
 #include "MonasteryEditor.h"
 #include "EpubWriter.h"
@@ -78,7 +80,11 @@
 
 namespace {
 
-const QString kQuireVersion = QStringLiteral("0.3.30");
+#ifndef QUIRE_VERSION
+#define QUIRE_VERSION "0.3.33"
+#endif
+// Follows the CMake project version (informational only; nothing reads it back from quire.json).
+const QString kQuireVersion = QStringLiteral(QUIRE_VERSION);
 
 QString canonicalOrAbs(const QString &path)
 {
@@ -367,22 +373,26 @@ int runJsInt(QWebEnginePage *page, const QString &js, int fallback = 0)
 {
     if (!page)
         return fallback;
-    int result = fallback;
-    bool done = false;
+    // UAF fix: callback may arrive after the 1.5 s timeout; share state by value.
+    struct State { bool done = false; int result = 0; QPointer<QEventLoop> loop; };
+    auto st = std::make_shared<State>();
+    st->result = fallback;
     QEventLoop loop;
+    st->loop = &loop;
     QTimer safety;
     safety.setSingleShot(true);
     QObject::connect(&safety, &QTimer::timeout, &loop, &QEventLoop::quit);
-    page->runJavaScript(js, [&](const QVariant &v) {
-        result = v.toInt();
-        done = true;
-        loop.quit();
+    page->runJavaScript(js, [st](const QVariant &v) {
+        st->result = v.toInt();
+        st->done = true;
+        if (st->loop)
+            st->loop->quit();
     });
-    if (!done) {
+    if (!st->done) {
         safety.start(1500);
         loop.exec();
     }
-    return result;
+    return st->result;
 }
 
 enum class MatterKind { Front, Middle, Back };
@@ -869,11 +879,8 @@ QString buildPaperbackPdfHtml(const QString &bookTitle,
 
 bool writeTextFilePath(const QString &path, const QString &text)
 {
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
-        return false;
-    const QByteArray bytes = text.toUtf8();
-    return f.write(bytes) == bytes.size();
+    QString err;
+    return DocumentIo::writeTextAtomic(path, text.toUtf8(), &err);
 }
 
 bool printWebEnginePdf(QWebEnginePage *page, const QString &pdfPath,
@@ -1263,7 +1270,7 @@ QuireFrame::QuireFrame(QWidget *parent)
     , m_currentTheme(themeForId(ThemeId::Leather))
 {
     setWindowTitle(QStringLiteral("Quire"));
-    setWindowIcon(QIcon(QStringLiteral(":/icons/monastery.png")));
+    setWindowIcon(QIcon(QStringLiteral(":/icons/quire.png")));
     resize(1280, 820);
 
     createActions();
@@ -1339,7 +1346,7 @@ QuireFrame::QuireFrame(QWidget *parent)
             this, &QuireFrame::onPdfPrintingFinished);
     connect(m_editor, &MonasteryEditor::ready, this, [this](bool ok) {
         if (ok)
-            applyTheme(m_currentTheme.themeId);
+            applyTheme(m_currentTheme.themeId, false);
         if (!QCoreApplication::arguments().contains(QStringLiteral("--listen")))
             return;
         if (!ok) {
@@ -1372,7 +1379,16 @@ QuireFrame::QuireFrame(QWidget *parent)
             openProject(project);
     }
 
-    applyTheme(themeIdFromString(settings.value(QStringLiteral("theme"), QStringLiteral("leather")).toString()));
+    const bool followBushidos = settings.value(QStringLiteral("followBushidos"), true).toBool();
+    if (m_followBushidosAction) {
+        const QSignalBlocker blocker(m_followBushidosAction);
+        m_followBushidosAction->setChecked(followBushidos);
+    }
+    const ThemeId savedTheme = themeIdFromString(settings.value(QStringLiteral("theme"), QStringLiteral("leather")).toString());
+    if (followBushidos && bushidosNeonActive())
+        applyTheme(ThemeId::Neon, false);   // auto: never overwrite the saved manual theme
+    else
+        applyTheme(savedTheme);
 }
 
 QuireFrame::~QuireFrame() = default;
@@ -1565,6 +1581,12 @@ void QuireFrame::createActions()
     connect(m_findAction, &QAction::triggered, this, &QuireFrame::onFind);
     addAction(m_findAction);
 
+    m_replaceAction = new QAction(QStringLiteral("&Replace in Scene…"), this);
+    m_replaceAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+H")));
+    m_replaceAction->setShortcutContext(Qt::ApplicationShortcut);
+    connect(m_replaceAction, &QAction::triggered, this, &QuireFrame::onShowReplace);
+    addAction(m_replaceAction);
+
     m_pageBreakAction = new QAction(QStringLiteral("Insert Page &Break"), this);
     connect(m_pageBreakAction, &QAction::triggered, this, [this]() {
         if (m_editor)
@@ -1690,6 +1712,7 @@ void QuireFrame::createMenus()
     editMenu->addAction(m_pasteAction);
     editMenu->addSeparator();
     editMenu->addAction(m_findAction);
+    editMenu->addAction(m_replaceAction);
     editMenu->addSeparator();
     editMenu->addAction(m_boldAction);
     editMenu->addAction(m_italicAction);
@@ -1724,10 +1747,28 @@ void QuireFrame::createMenus()
         m_themeGroup->addAction(action);
         const ThemeId id = th.themeId;
         connect(action, &QAction::triggered, this, [this, id](bool checked) {
-            if (checked)
+            if (checked) {
+                // A manual pick overrides "Follow BushidOS theme".
+                QSettings s(kOrg, kApp);
+                s.setValue(QStringLiteral("followBushidos"), false);
+                if (m_followBushidosAction) {
+                    const QSignalBlocker b(m_followBushidosAction);
+                    m_followBushidosAction->setChecked(false);
+                }
                 applyTheme(id);
+            }
         });
     }
+    themeMenu->addSeparator();
+    m_followBushidosAction = themeMenu->addAction(QStringLiteral("Follow BushidOS theme"));
+    m_followBushidosAction->setCheckable(true);
+    m_followBushidosAction->setToolTip(QStringLiteral("Use BushidOS Neon automatically when the desktop theme is BushidOS-Neon"));
+    connect(m_followBushidosAction, &QAction::toggled, this, [this](bool on) {
+        QSettings s(kOrg, kApp);
+        s.setValue(QStringLiteral("followBushidos"), on);
+        const ThemeId saved = themeIdFromString(s.value(QStringLiteral("theme"), QStringLiteral("leather")).toString());
+        applyTheme(on && bushidosNeonActive() ? ThemeId::Neon : saved, false);
+    });
 
     QMenu *helpMenu = menuBar()->addMenu(QStringLiteral("&Help"));
     helpMenu->addAction(m_aboutAction);
@@ -1847,11 +1888,13 @@ bool QuireFrame::writeTextFile(const QString &path, const QString &text) const
 {
     QFileInfo info(path);
     QDir().mkpath(info.absolutePath());
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+    QString err;
+    if (!DocumentIo::writeTextAtomic(path, text.toUtf8(), &err)) {
+        if (!err.isEmpty())
+            qWarning("Quire: save failed for %s: %s", qPrintable(path), qPrintable(err));
         return false;
-    const QByteArray bytes = text.toUtf8();
-    return f.write(bytes) == bytes.size();
+    }
+    return true;
 }
 
 QString QuireFrame::readTextFile(const QString &path) const
@@ -2897,6 +2940,7 @@ int QuireFrame::runHeadlessCompile(const QString &projectDir)
     if (!compiled && err.isEmpty())
         std::fprintf(stdout, "compile-error: compileToDisk failed\n");
 
+    std::fprintf(stdout, "version: %s\n", qPrintable(QCoreApplication::applicationVersion()));
     std::fprintf(stdout, "compiled: epub=%s xhtml=%s pdf=%s heading1:%d\n",
                  epubOk ? "ok" : "fail",
                  xhtmlOk ? "ok" : "fail",
@@ -3144,6 +3188,7 @@ void QuireFrame::runListenProof()
     std::fprintf(stdout, "heading1: %d  heading2: %d\n", h1, h2);
     if (!err.isEmpty())
         std::fprintf(stdout, "compile-error: %s\n", qPrintable(err));
+    std::fprintf(stdout, "version: %s\n", qPrintable(QCoreApplication::applicationVersion()));
     std::fprintf(stdout, "health: %s\n", ok ? "ok" : "fail");
     std::fflush(stdout);
 
@@ -3340,17 +3385,25 @@ bool QuireFrame::persistCurrentScene(bool markCleanAfter)
     if (m_currentScenePath.isEmpty() || !m_editor)
         return false;
 
-    QString html;
+    // UAF fix: fetchHtml's callback may fire after the 2 s timeout returned.
+    struct State { bool done = false; QString html; QPointer<QEventLoop> loop; };
+    auto st = std::make_shared<State>();
     QEventLoop loop;
+    st->loop = &loop;
     QTimer safety;
     safety.setSingleShot(true);
     QObject::connect(&safety, &QTimer::timeout, &loop, &QEventLoop::quit);
-    m_editor->fetchHtml([&](const QString &h) {
-        html = h;
-        loop.quit();
+    m_editor->fetchHtml([st](const QString &h) {
+        st->html = h;
+        st->done = true;
+        if (st->loop)
+            st->loop->quit();
     });
-    safety.start(2000);
-    loop.exec();
+    if (!st->done) {
+        safety.start(2000);
+        loop.exec();
+    }
+    QString html = st->html;
     if (html.trimmed().isEmpty())
         html = m_editor->lastGoodHtml();
 
@@ -4460,6 +4513,8 @@ void QuireFrame::applyUiFont(const Theme &theme)
         ui.setFamilies({"IBM Plex Mono", "Fixed", "Courier New", "DejaVu Sans Mono", "sans-serif"});
     else if (theme.themeId == ThemeId::Leather)
         ui.setFamilies({"Gelasio", "Georgia", "Noto Serif", "serif"});
+    else if (theme.themeId == ThemeId::Neon)
+        ui.setFamilies({"Noto Sans", "DejaVu Sans", "sans-serif"});
     else
         ui.setFamilies({"Courier New", "Liberation Mono", "DejaVu Sans Mono", "monospace"});
     ui.setPointSize(10);
@@ -4602,6 +4657,21 @@ void QuireFrame::setupFindDialog()
     buttons->addWidget(closeBtn);
     layout->addLayout(buttons);
 
+    // Replace works on the current scene only (Find stays manuscript-wide).
+    layout->addWidget(new QLabel(QStringLiteral("Replace in this scene with:"), m_findDialog));
+    m_replaceEdit = new QLineEdit(m_findDialog);
+    layout->addWidget(m_replaceEdit);
+    auto *repButtons = new QHBoxLayout;
+    auto *repBtn = new QPushButton(QStringLiteral("Replace"), m_findDialog);
+    auto *repAllBtn = new QPushButton(QStringLiteral("Replace All in Scene"), m_findDialog);
+    repButtons->addWidget(repBtn);
+    repButtons->addWidget(repAllBtn);
+    layout->addLayout(repButtons);
+    m_replaceStatus = new QLabel(m_findDialog);
+    layout->addWidget(m_replaceStatus);
+    connect(repBtn, &QPushButton::clicked, this, &QuireFrame::onReplaceInScene);
+    connect(repAllBtn, &QPushButton::clicked, this, &QuireFrame::onReplaceAllInScene);
+
     connect(nextBtn, &QPushButton::clicked, this, &QuireFrame::onFindNext);
     connect(prevBtn, &QPushButton::clicked, this, &QuireFrame::onFindPrevious);
     connect(closeBtn, &QPushButton::clicked, m_findDialog, &QDialog::hide);
@@ -4703,6 +4773,47 @@ void QuireFrame::onFind()
     m_findEdit->selectAll();
 }
 
+void QuireFrame::onShowReplace()
+{
+    onFind();
+    if (m_replaceEdit)
+        m_replaceEdit->setFocus();
+}
+
+void QuireFrame::onReplaceInScene()
+{
+    if (!m_findEdit || !m_replaceEdit || !m_editor)
+        return;
+    const QString needle = m_findEdit->text();
+    if (needle.isEmpty())
+        return;
+    m_editor->replaceCurrent(needle, m_replaceEdit->text(), false,
+                             [this, guard = QPointer<QuireFrame>(this)](int replaced, int remaining, int) {
+        if (!guard || !m_replaceStatus)
+            return;
+        m_replaceStatus->setText(replaced > 0
+            ? QStringLiteral("Replaced 1; %1 left in this scene").arg(remaining)
+            : QStringLiteral("Not found in this scene"));
+    });
+}
+
+void QuireFrame::onReplaceAllInScene()
+{
+    if (!m_findEdit || !m_replaceEdit || !m_editor)
+        return;
+    const QString needle = m_findEdit->text();
+    if (needle.isEmpty())
+        return;
+    m_editor->replaceAll(needle, m_replaceEdit->text(), false,
+                         [this, guard = QPointer<QuireFrame>(this)](int replaced) {
+        if (!guard || !m_replaceStatus)
+            return;
+        m_replaceStatus->setText(replaced > 0
+            ? QStringLiteral("Replaced %1 in this scene (one undo step)").arg(replaced)
+            : QStringLiteral("Not found in this scene"));
+    });
+}
+
 void QuireFrame::onFindNext()
 {
     runFind(false);
@@ -4765,9 +4876,19 @@ void QuireFrame::applyBinderStyle(const Theme &theme)
             .arg(treeFg, theme.chromeBg, theme.chromeHi,
                  theme.pageAsObject ? theme.pageBg : theme.accent, theme.chromeLo));
     }
+    if (m_treeView && theme.themeId == ThemeId::Neon) {
+        // Binder in Neon: base background, magenta_deep selection, cyan hover.
+        m_treeView->setStyleSheet(m_treeView->styleSheet() + QStringLiteral(
+            "QTreeView, QTreeView::item, QTreeView::branch { color: #ecebf7; background-color: #0f0d18; }"
+            "QTreeView { border: none; outline: 0; selection-background-color: #c0176e; selection-color: #ffffff; }"
+            "QTreeView::item:hover { background-color: #15121f; color: #00e5ff; }"
+            "QTreeView::item:selected, QTreeView::branch:selected { background-color: #c0176e; color: #ffffff; }"
+            "QTreeView QLineEdit { color: #ecebf7; background-color: #15121f; border: 1px solid #00e5ff;"
+            " selection-background-color: #c0176e; selection-color: #ffffff; }"));
+    }
 }
 
-void QuireFrame::applyTheme(ThemeId id)
+void QuireFrame::applyTheme(ThemeId id, bool persist)
 {
     const Theme t = themeForId(id);
     m_currentTheme = t;
@@ -4844,6 +4965,9 @@ void QuireFrame::applyTheme(ThemeId id)
     dialogCss.replace(QStringLiteral("__SELBG__"), t.menuSelectedBg);
     dialogCss.replace(QStringLiteral("__SELFG__"), t.menuSelectedFg);
     dialogCss.replace(QStringLiteral("__CHROMEFG__"), chromeFg);
+    if (t.themeId == ThemeId::Neon)
+        dialogCss += QStringLiteral("QMainWindow, QMainWindow > QWidget { background-color: #17141f; color: #e2e0f0; }")
+                     + neonExtraQss();
     qApp->setStyleSheet(dialogCss);
 
     colorizeToolbarIcons(t);
@@ -4857,7 +4981,9 @@ void QuireFrame::applyTheme(ThemeId id)
     if (m_editor)
         m_editor->applyTheme(t);
 
-    QSettings settings(kOrg, kApp);
-    settings.setValue(QStringLiteral("theme"), t.id);
+    if (persist) {
+        QSettings settings(kOrg, kApp);
+        settings.setValue(QStringLiteral("theme"), t.id);
+    }
 }
 

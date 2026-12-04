@@ -1,0 +1,260 @@
+--- a/editor.html
++++ b/editor.html
+@@ -3,6 +3,56 @@
+ <head>
+ <meta charset="UTF-8">
+ <style>
++  /* FORK:quire-gelasio BEGIN */
++  @font-face {
++    font-family: "Gelasio";
++    src: url("qrc:/fonts/gelasio/Gelasio-Regular.ttf") format("truetype");
++    font-weight: 400;
++    font-style: normal;
++  }
++  @font-face {
++    font-family: "Gelasio";
++    src: url("qrc:/fonts/gelasio/Gelasio-Italic.ttf") format("truetype");
++    font-weight: 400;
++    font-style: italic;
++  }
++  @font-face {
++    font-family: "Gelasio";
++    src: url("qrc:/fonts/gelasio/Gelasio-Bold.ttf") format("truetype");
++    font-weight: 700;
++    font-style: normal;
++  }
++  @font-face {
++    font-family: "Gelasio";
++    src: url("qrc:/fonts/gelasio/Gelasio-BoldItalic.ttf") format("truetype");
++    font-weight: 700;
++    font-style: italic;
++  }
++  @font-face {
++    font-family: "Georgia";
++    src: url("qrc:/fonts/gelasio/Gelasio-Regular.ttf") format("truetype");
++    font-weight: 400;
++    font-style: normal;
++  }
++  @font-face {
++    font-family: "Georgia";
++    src: url("qrc:/fonts/gelasio/Gelasio-Italic.ttf") format("truetype");
++    font-weight: 400;
++    font-style: italic;
++  }
++  @font-face {
++    font-family: "Georgia";
++    src: url("qrc:/fonts/gelasio/Gelasio-Bold.ttf") format("truetype");
++    font-weight: 700;
++    font-style: normal;
++  }
++  @font-face {
++    font-family: "Georgia";
++    src: url("qrc:/fonts/gelasio/Gelasio-BoldItalic.ttf") format("truetype");
++    font-weight: 700;
++    font-style: italic;
++  }
++  /* FORK:quire-gelasio END */
+   :root {
+     --desk: #3C2F2F;
+     --page: #F5E8C7;
+@@ -15,7 +65,7 @@
+     --page-shadow: 0 10px 40px rgba(0,0,0,0.7);
+     --page-padding: 1in 0.85in;
+     --page-border: 1px solid #8B7355;
+-    --editor-font: Georgia, "Noto Serif", serif;
++    --editor-font: Georgia, Gelasio, "Noto Serif", serif; /* FORK:quire-gelasio */
+   }
+   html, body {
+     height: 100%;
+@@ -50,6 +100,15 @@
+     border-top: 1px dashed #8B7355;
+     margin: 30px 0;
+   }
++  /* FORK:quire-pagebreak BEGIN */
++  .page-break { min-height: 8px; padding: 4px 0; }
++  .page-break[contenteditable="false"] {
++    min-height: 8px;
++    user-select: none;
++    -webkit-user-select: none;
++    cursor: default;
++  }
++  /* FORK:quire-pagebreak END */
+   ::selection {
+     background: var(--selection-bg);
+     color: var(--selection-fg);
+@@ -392,6 +451,120 @@
+   }
+ }
+ 
++/* FORK:quire-pagebreak BEGIN */
++function normalizePageBreaks(ed) {
++  if (!ed) ed = document.getElementById('editor');
++  if (!ed) return;
++  const candidates = Array.from(ed.querySelectorAll('.page-break, [style*="page-break-after"]'));
++  candidates.forEach(function(el) {
++    if (!el.classList.contains('page-break'))
++      el.classList.add('page-break');
++    el.setAttribute('contenteditable', 'false');
++    while (el.firstChild)
++      el.removeChild(el.firstChild);
++    el.removeAttribute('style');
++  });
++  // Collapse consecutive .page-break siblings (ignore whitespace text nodes between)
++  const all = Array.from(ed.querySelectorAll('.page-break'));
++  for (let i = all.length - 1; i > 0; --i) {
++    const cur = all[i];
++    const prev = all[i - 1];
++    if (prev.parentNode !== cur.parentNode) continue;
++    let onlyWs = true;
++    let n = prev.nextSibling;
++    while (n && n !== cur) {
++      if (n.nodeType === 3 && !(n.textContent || '').trim()) {
++        n = n.nextSibling;
++        continue;
++      }
++      onlyWs = false;
++      break;
++    }
++    if (!onlyWs) continue;
++    n = prev.nextSibling;
++    while (n && n !== cur) {
++      const next = n.nextSibling;
++      n.parentNode.removeChild(n);
++      n = next;
++    }
++    cur.parentNode.removeChild(cur);
++  }
++  // Unwrap parent that only holds page-break(s) (e.g. centered wrapper left by Enter cloning)
++  Array.from(ed.querySelectorAll('.page-break')).forEach(function(el) {
++    const parent = el.parentNode;
++    if (!parent || parent === ed || parent.id === 'editor') return;
++    if (!(parent.tagName === 'DIV' || parent.tagName === 'P')) return;
++    const kids = Array.from(parent.childNodes);
++    const onlyBreaks = kids.every(function(n) {
++      if (n.nodeType === 3) return !(n.textContent || '').trim();
++      if (n.nodeType === 1 && n.classList && n.classList.contains('page-break')) return true;
++      return false;
++    });
++    if (!onlyBreaks) return;
++    while (parent.firstChild)
++      parent.parentNode.insertBefore(parent.firstChild, parent);
++    parent.parentNode.removeChild(parent);
++  });
++}
++
++function insertPageBreak() {
++  const ed = document.getElementById('editor');
++  if (!ed) return;
++  ed.focus();
++  _syncPendingTypingSnapshot();
++  const beforeHtml = ed.innerHTML;
++  const beforeSel = _captureSelectionPath(ed);
++  // Prefer DOM Range so caret lands in the empty block after a non-editable break.
++  const sel = window.getSelection();
++  let range = null;
++  if (sel && sel.rangeCount)
++    range = sel.getRangeAt(0).cloneRange();
++  if (!range) {
++    range = document.createRange();
++    range.selectNodeContents(ed);
++    range.collapse(false);
++  }
++  let container = range.startContainer;
++  if (container.nodeType === 3) container = container.parentNode;
++  const inside = container && container.closest ? container.closest('.page-break') : null;
++  if (inside) {
++    range = document.createRange();
++    range.setStartAfter(inside);
++    range.collapse(true);
++  } else {
++    try { range.deleteContents(); } catch (e) {}
++  }
++
++  const brk = document.createElement('div');
++  brk.className = 'page-break';
++  brk.setAttribute('contenteditable', 'false');
++  const after = document.createElement('div');
++  after.appendChild(document.createElement('br'));
++  const frag = document.createDocumentFragment();
++  frag.appendChild(brk);
++  frag.appendChild(after);
++  range.insertNode(frag);
++
++  if (sel) {
++    const caret = document.createRange();
++    caret.setStart(after, 0);
++    caret.collapse(true);
++    sel.removeAllRanges();
++    sel.addRange(caret);
++  }
++  const afterHtml = ed.innerHTML;
++  const afterSel = _captureSelectionPath(ed);
++  window._inBatchEdit = true;
++  _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
++  window._lastSnapHtml = afterHtml;
++  window._lastSnapSel = afterSel;
++  bumpRevision(true);
++  window._inBatchEdit = false;
++  window._selRev++;
++}
++
++/* FORK:quire-pagebreak END */
++
+ function setContent(html) {
+   window._loading = true;
+   const ed = document.getElementById('editor');
+@@ -400,6 +573,7 @@
+     box.checked = box.checked || box.hasAttribute('checked');
+     syncTaskState(box);
+   });
++  normalizePageBreaks(ed); /* FORK:quire-pagebreak */
+   window.monasteryDirty = false;
+   window._loading = false;
+   _resetUndoTimeline(ed.innerHTML);
+@@ -1604,6 +1778,46 @@
+       }
+     }
+   });
++  /* FORK:quire-pagebreak BEGIN: Enter on a page break moves below it */
++  ed.addEventListener('keydown', function(e) {
++    if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
++    const sel = window.getSelection();
++    if (!sel || !sel.rangeCount) return;
++    let node = sel.getRangeAt(0).startContainer;
++    if (node.nodeType === 3) node = node.parentNode;
++    const pb = node && node.closest ? node.closest('.page-break') : null;
++    if (!pb) return;
++    e.preventDefault();
++    _syncPendingTypingSnapshot();
++    const beforeHtml = ed.innerHTML;
++    const beforeSel = _captureSelectionPath(ed);
++    let after = pb.nextElementSibling;
++    if (!after || after.classList.contains('page-break')) {
++      after = document.createElement('div');
++      after.appendChild(document.createElement('br'));
++      if (pb.nextSibling)
++        pb.parentNode.insertBefore(after, pb.nextSibling);
++      else
++        pb.parentNode.appendChild(after);
++    }
++    const r = document.createRange();
++    r.setStart(after, 0);
++    r.collapse(true);
++    sel.removeAllRanges();
++    sel.addRange(r);
++    const afterHtml = ed.innerHTML;
++    if (afterHtml !== beforeHtml) {
++      const afterSel = _captureSelectionPath(ed);
++      window._inBatchEdit = true;
++      _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
++      window._lastSnapHtml = afterHtml;
++      window._lastSnapSel = afterSel;
++      bumpRevision(true);
++      window._inBatchEdit = false;
++    }
++    window._selRev++;
++  });
++  /* FORK:quire-pagebreak END */
+   ed.addEventListener('drop', function() { setTimeout(function() { onUserInput({ inputType: 'drop' }); }, 0); });
+   document.addEventListener('selectionchange', function() { window._selRev++; });
+   const handleCheckboxToggle = function(e) {

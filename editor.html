@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <style>
+  /* FORK:quire-gelasio BEGIN */
   @font-face {
     font-family: "Gelasio";
     src: url("qrc:/fonts/gelasio/Gelasio-Regular.ttf") format("truetype");
@@ -51,6 +52,7 @@
     font-weight: 700;
     font-style: italic;
   }
+  /* FORK:quire-gelasio END */
   :root {
     --desk: #3C2F2F;
     --page: #F5E8C7;
@@ -63,7 +65,7 @@
     --page-shadow: 0 10px 40px rgba(0,0,0,0.7);
     --page-padding: 1in 0.85in;
     --page-border: 1px solid #8B7355;
-    --editor-font: Georgia, Gelasio, "Noto Serif", serif;
+    --editor-font: Georgia, Gelasio, "Noto Serif", serif; /* FORK:quire-gelasio */
   }
   html, body {
     height: 100%;
@@ -97,15 +99,16 @@
     border: none;
     border-top: 1px dashed #8B7355;
     margin: 30px 0;
-    min-height: 8px;
-    padding: 4px 0;
   }
+  /* FORK:quire-pagebreak BEGIN */
+  .page-break { min-height: 8px; padding: 4px 0; }
   .page-break[contenteditable="false"] {
     min-height: 8px;
     user-select: none;
     -webkit-user-select: none;
     cursor: default;
   }
+  /* FORK:quire-pagebreak END */
   ::selection {
     background: var(--selection-bg);
     color: var(--selection-fg);
@@ -118,6 +121,30 @@
   #editor table { border-collapse: collapse; width: 100%; margin: 0.6em 0 0.8em; }
   #editor th, #editor td { border: 1px solid #ddd; padding: 0.3em 0.5em; vertical-align: top; }
   #editor th { background: #f0f0f0; font-weight: bold; text-align: left; }
+  /* BushidOS Neon: only active when <html> has class theme-neon (set by applyTheme). */
+  html.theme-neon #editor { caret-color: #00e5ff; }
+  html.theme-neon ::selection { background: #c0176e; color: #ffffff; }
+  html.theme-neon #editor h1, html.theme-neon #editor h2 { color: #ff2e88; }
+  html.theme-neon #editor h3, html.theme-neon #editor h4, html.theme-neon #editor h5, html.theme-neon #editor h6 { color: #00e5ff; }
+  html.theme-neon #editor a { color: #00e5ff; text-decoration: underline; text-decoration-color: rgba(0, 229, 255, 0.5); }
+  html.theme-neon #editor a:visited { color: #b388ff; }
+  html.theme-neon #editor code, html.theme-neon #editor pre { font-family: "DejaVu Sans Mono", "Liberation Mono", monospace; background: #15121f; color: #ffcc4d; border: 1px solid #3a3350; border-radius: 4px; }
+  html.theme-neon #editor code { padding: 0.05em 0.3em; }
+  html.theme-neon #editor pre { padding: 0.6em 0.8em; overflow-x: auto; }
+  html.theme-neon #editor pre code { border: none; padding: 0; background: none; }
+  html.theme-neon #editor blockquote { border-left: 3px solid #ff2e88; margin-left: 0; padding-left: 1em; color: #c9c6dc; }
+  html.theme-neon #editor hr { border: none; border-top: 1px solid #3a3350; }
+  html.theme-neon .page-break { border-top-color: #3a3350; }
+  html.theme-neon #editor th, html.theme-neon #editor td { border-color: #3a3350; }
+  html.theme-neon #editor th { background: #17141f; color: #ecebf7; }
+  html.theme-neon li.task input[type=checkbox] { accent-color: #00e5ff; }
+  html.theme-neon::-webkit-scrollbar, html.theme-neon ::-webkit-scrollbar { width: 12px; height: 12px; background: #121019; }
+  html.theme-neon::-webkit-scrollbar-thumb, html.theme-neon ::-webkit-scrollbar-thumb { background: #4a4262; border-radius: 4px; border: 2px solid #121019; }
+  html.theme-neon::-webkit-scrollbar-thumb:hover, html.theme-neon ::-webkit-scrollbar-thumb:hover { background: #298ba9; }
+  html.theme-neon::-webkit-scrollbar-corner, html.theme-neon ::-webkit-scrollbar-corner { background: #121019; }
+  @media print {
+    html.theme-neon #editor * { color: #000000 !important; background: transparent !important; border-color: #999999 !important; }
+  }
   @media print {
     html, body, .page, #editor {
       background: #ffffff !important;
@@ -150,6 +177,7 @@
     li.task input[type=checkbox] { display: none; }
     li.task > span::before { content: "[ ] "; font-family: inherit; }
     li.task.done > span::before { content: "[x] "; }
+    #editor th, #editor td { border: 1px solid #333333 !important; color: #000000 !important; background: transparent !important; }
   }
 </style>
 </head>
@@ -160,10 +188,256 @@
 
 <script>
 window.monasteryDirty = false;
+window._monasteryRev = 0;
+window._wordCountRev = -1;
+window._cachedWordCount = 0;
+window._selRev = 1;
+window._lastPolledSelRev = 0;
+window._undoStates = [];
+window._undoIdx = -1;
+window._undoBytes = 0;
+const _UNDO_MAX_STATES = 50;
+const _UNDO_MAX_BYTES = 16 * 1024 * 1024;
+window._inUndoRedo = false;
+window._inBatchEdit = false;
+window._inExecCmd = false;
+window._lastSnapHtml = '';
+window._lastSnapSel = null;
+
+const _BLOCK_TAGS = {
+  P:1, DIV:1, H1:1, H2:1, H3:1, H4:1, H5:1, H6:1,
+  LI:1, UL:1, OL:1, TD:1, TH:1, TR:1, TABLE:1,
+  BLOCKQUOTE:1, PRE:1, HR:1, BR:1, SECTION:1, ARTICLE:1
+};
+
+function _truncateRedoStates() {
+  if (window._undoIdx < 0) return;
+  while (window._undoStates.length - 1 > window._undoIdx) {
+    const dropped = window._undoStates.pop();
+    window._undoBytes -= dropped.bytes;
+  }
+  if (window._undoBytes < 0) window._undoBytes = 0;
+}
+
+function _trimUndoTimeline() {
+  while ((window._undoStates.length > _UNDO_MAX_STATES || window._undoBytes > _UNDO_MAX_BYTES)
+         && window._undoStates.length > 2 && window._undoIdx > 0) {
+    const dropped = window._undoStates.shift();
+    window._undoBytes -= dropped.bytes;
+    window._undoIdx--;
+  }
+  if (window._undoBytes < 0) window._undoBytes = 0;
+}
+
+function _resetUndoTimeline(html) {
+  const h = String(html || '');
+  const b = h.length * 2;
+  window._undoStates = [{
+    html: h,
+    sel: null,
+    bytes: b,
+    typing: false,
+    inputType: '',
+    ts: 0
+  }];
+  window._undoIdx = 0;
+  window._undoBytes = b;
+  window._lastSnapHtml = h;
+  window._lastSnapSel = null;
+}
+
+function getUndoHistoryStats() {
+  const n = window._undoStates.length;
+  const idx = window._undoIdx;
+  return {
+    stateCount: n,
+    undoDepth: idx > 0 ? idx : 0,
+    redoDepth: (idx >= 0 && n > idx + 1) ? (n - 1 - idx) : 0,
+    totalBytes: window._undoBytes,
+    maxBytes: _UNDO_MAX_BYTES,
+    deduplicated: true
+  };
+}
+
+function bumpRevision(setDirty) {
+  window._monasteryRev++;
+  if (setDirty && !window._loading) {
+    window.monasteryDirty = true;
+    if (!window._inUndoRedo && !window._inBatchEdit) {
+      _truncateRedoStates();
+    }
+  }
+}
+
+function _nodePathFromRoot(root, node) {
+  if (!root || !node) return null;
+  if (node === root) return [];
+  const path = [];
+  let cur = node;
+  while (cur && cur !== root) {
+    const parent = cur.parentNode;
+    if (!parent) return null;
+    let idx = -1;
+    const kids = parent.childNodes;
+    for (let i = 0; i < kids.length; i++) {
+      if (kids[i] === cur) { idx = i; break; }
+    }
+    if (idx < 0) return null;
+    path.push(idx);
+    cur = parent;
+  }
+  if (cur !== root) return null;
+  path.reverse();
+  return path;
+}
+
+function _resolveNodePath(root, path) {
+  if (!root || !path) return null;
+  let cur = root;
+  for (let i = 0; i < path.length; i++) {
+    const idx = path[i];
+    if (!cur || !cur.childNodes || idx < 0 || idx >= cur.childNodes.length)
+      return null;
+    cur = cur.childNodes[idx];
+  }
+  return cur;
+}
+
+function _captureSelectionPath(ed) {
+  if (!ed) return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const r = sel.getRangeAt(0);
+  if (!ed.contains(r.startContainer) || !ed.contains(r.endContainer))
+    return null;
+  const startPath = _nodePathFromRoot(ed, r.startContainer);
+  const endPath = _nodePathFromRoot(ed, r.endContainer);
+  if (!startPath || !endPath) return null;
+  return {
+    startPath: startPath,
+    startOffset: r.startOffset,
+    endPath: endPath,
+    endOffset: r.endOffset
+  };
+}
+
+function _restoreSelectionPath(ed, saved) {
+  if (!ed || !saved) return false;
+  const startNode = _resolveNodePath(ed, saved.startPath);
+  const endNode = _resolveNodePath(ed, saved.endPath);
+  if (!startNode || !endNode) return false;
+  const maxStart = (startNode.nodeType === 3) ? startNode.nodeValue.length : startNode.childNodes.length;
+  const maxEnd = (endNode.nodeType === 3) ? endNode.nodeValue.length : endNode.childNodes.length;
+  const sOff = Math.max(0, Math.min(saved.startOffset, maxStart));
+  const eOff = Math.max(0, Math.min(saved.endOffset, maxEnd));
+  try {
+    ed.focus();
+    const r = document.createRange();
+    r.setStart(startNode, sOff);
+    r.setEnd(endNode, eOff);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function _restoreSnapshotHtml(html, savedSel) {
+  const ed = document.getElementById('editor');
+  if (!ed) return;
+  ed.innerHTML = html;
+  ed.querySelectorAll('li.task input[type=checkbox]').forEach(function(box) {
+    box.checked = box.checked || box.hasAttribute('checked');
+    syncTaskState(box);
+  });
+  if (savedSel)
+    _restoreSelectionPath(ed, savedSel);
+}
+
+function _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel, meta) {
+  if (beforeHtml === afterHtml) return;
+  if (window._undoStates.length === 0 || window._undoIdx < 0) {
+    _resetUndoTimeline(beforeHtml);
+  }
+  _truncateRedoStates();
+  const cur = window._undoStates[window._undoIdx];
+  if (cur) {
+    if (beforeSel) cur.sel = beforeSel;
+    if (cur.html !== beforeHtml) {
+      const nb = beforeHtml.length * 2;
+      window._undoBytes += (nb - cur.bytes);
+      cur.html = beforeHtml;
+      cur.bytes = nb;
+    }
+  }
+  const afterBytes = afterHtml.length * 2;
+  window._undoStates.push({
+    html: afterHtml,
+    sel: afterSel || null,
+    bytes: afterBytes,
+    typing: !!(meta && meta.typing),
+    inputType: (meta && meta.inputType) ? meta.inputType : '',
+    ts: (meta && meta.ts) ? meta.ts : 0
+  });
+  window._undoIdx = window._undoStates.length - 1;
+  window._undoBytes += afterBytes;
+  _trimUndoTimeline();
+}
+
+function _syncPendingTypingSnapshot() {
+  const ed = document.getElementById('editor');
+  if (!ed) return;
+  const cur = ed.innerHTML;
+  if (cur !== window._lastSnapHtml) {
+    const curSel = _captureSelectionPath(ed);
+    _pushSnapshotUndo(window._lastSnapHtml, cur, window._lastSnapSel, curSel);
+    window._lastSnapHtml = cur;
+    window._lastSnapSel = curSel;
+  }
+}
+
+function computeWordCountFast(root) {
+  if (!root) return 0;
+  let count = 0;
+  let inWord = false;
+  function walk(node) {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      const nt = child.nodeType;
+      if (nt === 3) {
+        const s = child.nodeValue;
+        for (let i = 0, len = s.length; i < len; i++) {
+          const c = s.charCodeAt(i);
+          if (c <= 32 || c === 160 || c === 8203) {
+            inWord = false;
+          } else if (!inWord) {
+            inWord = true;
+            count++;
+          }
+        }
+      } else if (nt === 1) {
+        const tag = child.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE') continue;
+        const blk = !!_BLOCK_TAGS[tag];
+        if (blk) inWord = false;
+        if (tag !== 'BR' && tag !== 'HR' && tag !== 'INPUT')
+          walk(child);
+        if (blk) inWord = false;
+      }
+    }
+  }
+  walk(root);
+  return count;
+}
 
 function getWordCount() {
-  const text = document.getElementById('editor').innerText || '';
-  return text.trim().split(/\s+/).filter(Boolean).length;
+  if (window._wordCountRev === window._monasteryRev)
+    return window._cachedWordCount;
+  const ed = document.getElementById('editor');
+  window._cachedWordCount = computeWordCountFast(ed);
+  window._wordCountRev = window._monasteryRev;
+  return window._cachedWordCount;
 }
 function syncTaskState(box) {
   if (!box) return;
@@ -177,6 +451,7 @@ function syncTaskState(box) {
   }
 }
 
+/* FORK:quire-pagebreak BEGIN */
 function normalizePageBreaks(ed) {
   if (!ed) ed = document.getElementById('editor');
   if (!ed) return;
@@ -236,6 +511,9 @@ function insertPageBreak() {
   const ed = document.getElementById('editor');
   if (!ed) return;
   ed.focus();
+  _syncPendingTypingSnapshot();
+  const beforeHtml = ed.innerHTML;
+  const beforeSel = _captureSelectionPath(ed);
   // Prefer DOM Range so caret lands in the empty block after a non-editable break.
   const sel = window.getSelection();
   let range = null;
@@ -274,8 +552,18 @@ function insertPageBreak() {
     sel.removeAllRanges();
     sel.addRange(caret);
   }
-  if (!window._loading) window.monasteryDirty = true;
+  const afterHtml = ed.innerHTML;
+  const afterSel = _captureSelectionPath(ed);
+  window._inBatchEdit = true;
+  _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
+  window._lastSnapHtml = afterHtml;
+  window._lastSnapSel = afterSel;
+  bumpRevision(true);
+  window._inBatchEdit = false;
+  window._selRev++;
 }
+
+/* FORK:quire-pagebreak END */
 
 function setContent(html) {
   window._loading = true;
@@ -285,9 +573,12 @@ function setContent(html) {
     box.checked = box.checked || box.hasAttribute('checked');
     syncTaskState(box);
   });
-  normalizePageBreaks(ed);
+  normalizePageBreaks(ed); /* FORK:quire-pagebreak */
   window.monasteryDirty = false;
   window._loading = false;
+  _resetUndoTimeline(ed.innerHTML);
+  bumpRevision(false);
+  window._selRev++;
 }
 
 function escapeHtml(s) {
@@ -311,11 +602,364 @@ function insertChecklist() {
   } else {
     html = '<ul class="checklist">' + item('&#8203;') + '</ul>';
   }
-  document.execCommand('insertHTML', false, html);
-  if (!window._loading) window.monasteryDirty = true;
+  execCommand('insertHTML', html);
+}
+
+function insertTable(rows, cols, withHeader) {
+  const ed = document.getElementById('editor');
+  if (!ed) return false;
+  rows = Math.max(1, Math.min(50, parseInt(rows, 10) || 3));
+  cols = Math.max(1, Math.min(20, parseInt(cols, 10) || 3));
+  let html = '<table><tbody>';
+  for (let r = 0; r < rows; r++) {
+    html += '<tr>';
+    const tag = (withHeader && r === 0) ? 'th' : 'td';
+    for (let c = 0; c < cols; c++) {
+      html += '<' + tag + '>&nbsp;</' + tag + '>';
+    }
+    html += '</tr>';
+  }
+  html += '</tbody></table><p><br></p>';
+  ed.focus();
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !ed.contains(sel.anchorNode)) {
+    const range = document.createRange();
+    range.selectNodeContents(ed);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  execCommand('insertHTML', html);
+  return true;
+}
+
+function _currentTableCell() {
+  const ed = document.getElementById('editor');
+  const sel = window.getSelection();
+  if (!ed || !sel || !sel.anchorNode) return null;
+  let n = sel.anchorNode;
+  if (n.nodeType === Node.TEXT_NODE) n = n.parentElement;
+  while (n && n !== ed) {
+    if (n.tagName === 'TD' || n.tagName === 'TH') return n;
+    n = n.parentElement;
+  }
+  return null;
+}
+
+function _focusCell(cell) {
+  if (!cell) return;
+  try {
+    const r = document.createRange();
+    r.selectNodeContents(cell);
+    r.collapse(true);
+    const s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  } catch (e) {}
+}
+
+function _buildTableGrid(table) {
+  const rows = Array.from(table.rows);
+  const grid = [];
+  let maxCols = 0;
+  for (let r = 0; r < rows.length; r++) {
+    if (!grid[r]) grid[r] = [];
+    let col = 0;
+    const cells = Array.from(rows[r].cells);
+    for (let i = 0; i < cells.length; i++) {
+      while (grid[r][col]) col++;
+      const cell = cells[i];
+      const cs = Math.max(1, cell.colSpan || 1);
+      const rs = Math.max(1, cell.rowSpan || 1);
+      const entry = { cell: cell, originRow: r, originCol: col, colSpan: cs, rowSpan: rs };
+      for (let dr = 0; dr < rs; dr++) {
+        if (!grid[r + dr]) grid[r + dr] = [];
+        for (let dc = 0; dc < cs; dc++) {
+          grid[r + dr][col + dc] = entry;
+        }
+      }
+      col += cs;
+    }
+    if (col > maxCols) maxCols = col;
+  }
+  return { grid: grid, maxCols: maxCols, rowCount: rows.length };
+}
+
+function _commitTableReplace(table, newNodeOrHtml, focusRowIdx, focusColIdx) {
+  const ed = document.getElementById('editor');
+  if (!ed || !table || !table.parentNode) return false;
+  _syncPendingTypingSnapshot();
+  const beforeHtml = ed.innerHTML;
+  const beforeSel = _captureSelectionPath(ed);
+  const parent = table.parentNode;
+
+  if (!newNodeOrHtml) {
+    const fallbackFocus = table.nextElementSibling || table.previousElementSibling;
+    parent.removeChild(table);
+    // Remove any stray bare <br> direct children and ensure at least one clean <p> remains if editor is now empty
+    Array.from(ed.childNodes).forEach(function(n) {
+      if (n.nodeType === 1 && n.tagName === 'BR') ed.removeChild(n);
+    });
+    const hasContent = Array.from(ed.childNodes).some(function(n) {
+      return n.nodeType === 1 || (n.nodeType === 3 && n.nodeValue.trim().length > 0);
+    });
+    let targetEl = (fallbackFocus && ed.contains(fallbackFocus)) ? fallbackFocus : null;
+    if (!hasContent) {
+      const p = document.createElement('p');
+      p.innerHTML = '<br>';
+      ed.appendChild(p);
+      targetEl = p;
+    }
+    if (targetEl) {
+      ed.focus();
+      const r = document.createRange();
+      r.selectNodeContents(targetEl);
+      r.collapse(true);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+    }
+  } else {
+    let liveTable = null;
+    if (typeof newNodeOrHtml === 'string') {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = newNodeOrHtml;
+      liveTable = tmp.querySelector('table');
+    } else {
+      liveTable = newNodeOrHtml;
+    }
+    if (!liveTable) return false;
+    parent.replaceChild(liveTable, table);
+    liveTable.querySelectorAll('li.task input[type=checkbox]').forEach(function(box) {
+      box.checked = box.checked || box.hasAttribute('checked');
+      syncTaskState(box);
+    });
+    if (liveTable.rows.length > 0) {
+      const rIdx = Math.max(0, Math.min(focusRowIdx, liveTable.rows.length - 1));
+      const targetRow = liveTable.rows[rIdx];
+      if (targetRow && targetRow.cells.length > 0) {
+        const cIdx = Math.max(0, Math.min(focusColIdx, targetRow.cells.length - 1));
+        _focusCell(targetRow.cells[cIdx]);
+      }
+    }
+  }
+
+  const afterHtml = ed.innerHTML;
+  const afterSel = _captureSelectionPath(ed);
+  window._inBatchEdit = true;
+  _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
+  window._lastSnapHtml = afterHtml;
+  window._lastSnapSel = afterSel;
+  bumpRevision(true);
+  window._inBatchEdit = false;
+  window._selRev++;
+  return true;
+}
+
+function tableOp(op) {
+  const cell = _currentTableCell();
+  if (!cell) return false;
+  const row = cell.parentElement;
+  if (!row || row.tagName !== 'TR') return false;
+  const table = cell.closest('table');
+  if (!table) return false;
+
+  const origRowIdx = row.rowIndex;
+  const origCellIdx = cell.cellIndex;
+
+  if (op === 'deleteTable') {
+    return _commitTableReplace(table, '', 0, 0);
+  }
+
+  const clone = table.cloneNode(true);
+  const cloneCell = (clone.rows[origRowIdx] && clone.rows[origRowIdx].cells[origCellIdx])
+    ? clone.rows[origRowIdx].cells[origCellIdx] : null;
+  if (!cloneCell) return false;
+
+  const info = _buildTableGrid(clone);
+  const grid = info.grid;
+  const maxCols = Math.max(1, info.maxCols);
+  let targetRow = origRowIdx;
+  let targetCol = origCellIdx;
+  let targetColSpan = Math.max(1, cloneCell.colSpan || 1);
+  for (let c = 0; c < (grid[origRowIdx] ? grid[origRowIdx].length : 0); c++) {
+    const e = grid[origRowIdx][c];
+    if (e && e.cell === cloneCell && e.originRow === origRowIdx) {
+      targetCol = e.originCol;
+      targetColSpan = e.colSpan;
+      break;
+    }
+  }
+
+  if (op === 'addRowAbove' || op === 'addRowBelow') {
+    const refRow = clone.rows[targetRow];
+    const newRow = document.createElement('tr');
+    for (let c = 0; c < maxCols; c++) {
+      const td = document.createElement('td');
+      td.innerHTML = '&nbsp;';
+      newRow.appendChild(td);
+    }
+    if (op === 'addRowAbove') {
+      refRow.parentNode.insertBefore(newRow, refRow);
+      return _commitTableReplace(table, clone, targetRow, targetCol);
+    } else {
+      refRow.parentNode.insertBefore(newRow, refRow.nextSibling);
+      return _commitTableReplace(table, clone, targetRow + 1, targetCol);
+    }
+  }
+
+  if (op === 'deleteRow') {
+    if (info.rowCount <= 1) {
+      return _commitTableReplace(table, null, 0, 0);
+    }
+    clone.rows[targetRow].remove();
+    return _commitTableReplace(table, clone, Math.min(targetRow, clone.rows.length - 1), targetCol);
+  }
+
+  if (op === 'addColLeft' || op === 'addColRight') {
+    const insertCol = (op === 'addColLeft') ? targetCol : (targetCol + targetColSpan);
+    const expanded = new Set();
+    for (let r = 0; r < clone.rows.length; r++) {
+      const tr = clone.rows[r];
+      const rowGrid = grid[r] || [];
+      const isHeaderRow = tr.cells.length > 0 && tr.cells[0].tagName === 'TH';
+      const occupying = rowGrid[insertCol];
+      if (occupying && occupying.originCol < insertCol && occupying.originCol + occupying.colSpan > insertCol) {
+        if (!expanded.has(occupying.cell)) {
+          occupying.cell.colSpan = (occupying.cell.colSpan || 1) + 1;
+          expanded.add(occupying.cell);
+        }
+        continue;
+      }
+      // Find first DOM cell in this row whose logical originCol >= insertCol
+      let refDomCell = null;
+      let logicalEnd = 0;
+      for (let c = 0; c < rowGrid.length; c++) {
+        const e = rowGrid[c];
+        if (!e) continue;
+        logicalEnd = Math.max(logicalEnd, c + 1);
+        if (e.originRow === r && e.originCol >= insertCol && !refDomCell) {
+          refDomCell = e.cell;
+        }
+      }
+      // Pad ragged short rows up to insertCol so the new column aligns logically
+      if (!refDomCell && logicalEnd < insertCol) {
+        for (let p = logicalEnd; p < insertCol; p++) {
+          const pad = document.createElement(isHeaderRow ? 'th' : 'td');
+          pad.innerHTML = '&nbsp;';
+          tr.appendChild(pad);
+        }
+      }
+      const nc = document.createElement(isHeaderRow ? 'th' : 'td');
+      nc.innerHTML = '&nbsp;';
+      tr.insertBefore(nc, refDomCell);
+    }
+    return _commitTableReplace(table, clone, targetRow, insertCol);
+  }
+
+  if (op === 'deleteCol') {
+    if (maxCols <= 1) {
+      return _commitTableReplace(table, null, 0, 0);
+    }
+    const shrunk = new Set();
+    const toRemove = new Set();
+    for (let r = 0; r < clone.rows.length; r++) {
+      const rowGrid = grid[r] || [];
+      const e = rowGrid[targetCol];
+      if (!e) continue;
+      if (e.colSpan > 1) {
+        if (!shrunk.has(e.cell)) {
+          const nextSpan = e.colSpan - 1;
+          if (nextSpan <= 1) e.cell.removeAttribute('colspan');
+          else e.cell.colSpan = nextSpan;
+          shrunk.add(e.cell);
+        }
+      } else {
+        toRemove.add(e.cell);
+      }
+    }
+    toRemove.forEach(function(c) { c.remove(); });
+    Array.from(clone.rows).forEach(function(tr) {
+      if (tr.cells.length === 0) tr.remove();
+    });
+    if (clone.rows.length === 0) {
+      return _commitTableReplace(table, null, 0, 0);
+    }
+    return _commitTableReplace(table, clone, Math.min(targetRow, clone.rows.length - 1), Math.max(0, targetCol - 1));
+  }
+
+  return false;
 }
 function execCommand(cmd, val) {
+  const ed = document.getElementById('editor');
+  if (cmd === 'undo') {
+    if (ed && ed.innerHTML !== window._lastSnapHtml)
+      _syncPendingTypingSnapshot();
+    if (window._undoIdx > 0) {
+      window._undoIdx--;
+      const target = window._undoStates[window._undoIdx];
+      window._inUndoRedo = true;
+      _restoreSnapshotHtml(target.html, target.sel);
+      window._lastSnapHtml = ed ? ed.innerHTML : target.html;
+      window._lastSnapSel = target.sel || null;
+      bumpRevision(true);
+      window._inUndoRedo = false;
+      window._selRev++;
+      return;
+    }
+    window._inUndoRedo = true;
+    document.execCommand('undo', false, val);
+    if (ed) {
+      window._lastSnapHtml = ed.innerHTML;
+      window._lastSnapSel = _captureSelectionPath(ed);
+    }
+    bumpRevision(true);
+    window._inUndoRedo = false;
+    window._selRev++;
+    return;
+  }
+  if (cmd === 'redo') {
+    if (window._undoIdx >= 0 && window._undoIdx + 1 < window._undoStates.length) {
+      window._undoIdx++;
+      const target = window._undoStates[window._undoIdx];
+      window._inUndoRedo = true;
+      _restoreSnapshotHtml(target.html, target.sel);
+      window._lastSnapHtml = ed ? ed.innerHTML : target.html;
+      window._lastSnapSel = target.sel || null;
+      bumpRevision(true);
+      window._inUndoRedo = false;
+      window._selRev++;
+      return;
+    }
+    window._inUndoRedo = true;
+    document.execCommand('redo', false, val);
+    if (ed) {
+      window._lastSnapHtml = ed.innerHTML;
+      window._lastSnapSel = _captureSelectionPath(ed);
+    }
+    bumpRevision(true);
+    window._inUndoRedo = false;
+    window._selRev++;
+    return;
+  }
+  _syncPendingTypingSnapshot();
+  const beforeHtml = ed ? ed.innerHTML : '';
+  const beforeSel = _captureSelectionPath(ed);
+  window._inExecCmd = true;
   document.execCommand(cmd, false, val);
+  window._inExecCmd = false;
+  if (ed) {
+    const afterHtml = ed.innerHTML;
+    const afterSel = _captureSelectionPath(ed);
+    if (afterHtml !== beforeHtml) {
+      window._inBatchEdit = true;
+      _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
+      window._lastSnapHtml = afterHtml;
+      window._lastSnapSel = afterSel;
+      window._inBatchEdit = false;
+    }
+  }
+  bumpRevision(true);
 }
 function markClean() {
   window.monasteryDirty = false;
@@ -324,9 +968,268 @@ function isDirty() {
   return !!window.monasteryDirty;
 }
 
+function _escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function _needleToPattern(needle) {
+  const norm = String(needle).replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n');
+  // Whitespace-only needles without explicit newlines must never match synthetic \n block boundaries.
+  if (norm.indexOf('\n') < 0 && norm.trim().length === 0) {
+    return _escapeRegex(norm);
+  }
+  const m = /^([ ]*)([\s\S]*?)([ ]*)$/.exec(norm);
+  const lead = m ? m[1] : '';
+  const core = m ? m[2] : norm;
+  const trail = m ? m[3] : '';
+  const corePat = _escapeRegex(core).replace(/ +/g, function(spaces) {
+    return spaces.length === 1 ? '[ \\n]+' : '[ \\n]{' + spaces.length + ',}';
+  });
+  return _escapeRegex(lead) + corePat + _escapeRegex(trail);
+}
+
+function _buildTextMap(root) {
+  const segments = [];
+  let text = '';
+  let needBlockSep = false;
+  function walk(node) {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      const nt = child.nodeType;
+      if (nt === 3) {
+        const raw = child.nodeValue;
+        if (!raw) continue;
+        const val = raw.replace(/\u00a0/g, ' ');
+        if (needBlockSep && text.length > 0 && text.charCodeAt(text.length - 1) !== 10) {
+          segments.push({ node: null, start: text.length, end: text.length + 1 });
+          text += '\n';
+        }
+        needBlockSep = false;
+        const start = text.length;
+        text += val;
+        segments.push({ node: child, start: start, end: text.length });
+      } else if (nt === 1) {
+        const tag = child.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE') continue;
+        if (tag === 'BR') {
+          segments.push({ node: null, start: text.length, end: text.length + 1 });
+          text += '\n';
+          needBlockSep = false;
+          continue;
+        }
+        const blk = !!_BLOCK_TAGS[tag];
+        if (blk && text.length > 0)
+          needBlockSep = true;
+        if (tag !== 'HR' && tag !== 'INPUT')
+          walk(child);
+        if (blk && text.length > 0)
+          needBlockSep = true;
+      }
+    }
+  }
+  walk(root);
+  return { text: text, segments: segments };
+}
+
+function _offsetToPoint(segments, offset, isEnd) {
+  if (!isEnd) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (offset >= seg.start && offset < seg.end) {
+        if (!seg.node) return null;
+        return { node: seg.node, offset: offset - seg.start, segIdx: i };
+      }
+    }
+  } else {
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const seg = segments[i];
+      if (offset > seg.start && offset <= seg.end) {
+        if (!seg.node) return null;
+        return { node: seg.node, offset: Math.min(seg.node.nodeValue.length, offset - seg.start), segIdx: i };
+      }
+    }
+  }
+  return null;
+}
+
+function _collectMatches(root, needle, matchCase) {
+  const matches = [];
+  if (!root || !needle) return matches;
+  const map = _buildTextMap(root);
+  if (!map.text) return matches;
+  const re = new RegExp(_needleToPattern(needle), matchCase ? 'g' : 'gi');
+  let m;
+  while ((m = re.exec(map.text)) !== null) {
+    if (m[0].length === 0) {
+      re.lastIndex++;
+      continue;
+    }
+    const startPt = _offsetToPoint(map.segments, m.index, false);
+    const endPt = _offsetToPoint(map.segments, m.index + m[0].length, true);
+    if (!startPt || !endPt) continue;
+    if (endPt.segIdx < startPt.segIdx) continue;
+    if (endPt.segIdx === startPt.segIdx && endPt.offset <= startPt.offset) continue;
+    let hasTextChars = false;
+    for (let si = startPt.segIdx; si <= endPt.segIdx; si++) {
+      const seg = map.segments[si];
+      if (seg && seg.node && seg.end > seg.start) {
+        hasTextChars = true;
+        break;
+      }
+    }
+    if (!hasTextChars) continue;
+    const candidate = {
+      startNode: startPt.node,
+      startOffset: startPt.offset,
+      endNode: endPt.node,
+      endOffset: endPt.offset
+    };
+    try {
+      const checkRange = _matchToRange(candidate);
+      if (checkRange.collapsed) continue;
+    } catch (e) {
+      continue;
+    }
+    matches.push(candidate);
+  }
+  return matches;
+}
+
+function _matchToRange(m) {
+  const range = document.createRange();
+  range.setStart(m.startNode, m.startOffset);
+  range.setEnd(m.endNode, m.endOffset);
+  return range;
+}
+
+function _selectMatch(m) {
+  const range = _matchToRange(m);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  try {
+    const el = m.startNode.parentElement;
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  } catch (e) {}
+}
+
+function findAndSelect(needle, backward, matchCase) {
+  const ed = document.getElementById('editor');
+  if (!ed || !needle) return { found: false, index: 0, total: 0 };
+  const matches = _collectMatches(ed, needle, !!matchCase);
+  if (!matches.length) return { found: false, index: 0, total: 0 };
+
+  const sel = window.getSelection();
+  let curRange = (sel && sel.rangeCount > 0) ? sel.getRangeAt(0) : null;
+  if (curRange && !ed.contains(curRange.startContainer))
+    curRange = null;
+
+  let chosen = backward ? matches.length - 1 : 0;
+  if (curRange) {
+    if (!backward) {
+      for (let i = 0; i < matches.length; i++) {
+        const mr = _matchToRange(matches[i]);
+        if (mr.compareBoundaryPoints(Range.START_TO_END, curRange) >= 0 &&
+            !(mr.compareBoundaryPoints(Range.START_TO_START, curRange) === 0 &&
+              mr.compareBoundaryPoints(Range.END_TO_END, curRange) === 0)) {
+          chosen = i;
+          break;
+        }
+      }
+    } else {
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const mr = _matchToRange(matches[i]);
+        if (mr.compareBoundaryPoints(Range.END_TO_START, curRange) <= 0 &&
+            !(mr.compareBoundaryPoints(Range.START_TO_START, curRange) === 0 &&
+              mr.compareBoundaryPoints(Range.END_TO_END, curRange) === 0)) {
+          chosen = i;
+          break;
+        }
+      }
+    }
+  }
+  _selectMatch(matches[chosen]);
+  return { found: true, index: chosen + 1, total: matches.length };
+}
+
+function replaceCurrent(needle, replacement, matchCase) {
+  const ed = document.getElementById('editor');
+  if (!ed || !needle) return { replaced: 0, remaining: 0 };
+  const sel = window.getSelection();
+  const curRange = (sel && sel.rangeCount > 0) ? sel.getRangeAt(0) : null;
+  const validCur = !!(curRange && !curRange.collapsed
+    && ed.contains(curRange.startContainer) && ed.contains(curRange.endContainer));
+  const curText = validCur
+    ? sel.toString().replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n') : '';
+  const eq = validCur && curText.length > 0
+    && new RegExp('^' + _needleToPattern(needle) + '$', matchCase ? '' : 'i').test(curText);
+  if (!eq) {
+    const hit = findAndSelect(needle, false, matchCase);
+    if (!hit.found) return { replaced: 0, remaining: 0 };
+  }
+  if (!sel || sel.rangeCount === 0 || sel.getRangeAt(0).collapsed)
+    return { replaced: 0, remaining: 0 };
+  ed.focus();
+  execCommand('insertText', replacement);
+  const next = findAndSelect(needle, false, matchCase);
+  return { replaced: 1, remaining: next.total, index: next.index };
+}
+
+function replaceAllText(needle, replacement, matchCase) {
+  const ed = document.getElementById('editor');
+  if (!ed || !needle) return { replaced: 0 };
+  _syncPendingTypingSnapshot();
+  const matches = _collectMatches(ed, needle, !!matchCase);
+  if (!matches.length) return { replaced: 0 };
+  const beforeHtml = ed.innerHTML;
+  const beforeSel = _captureSelectionPath(ed);
+  const rep = String(replacement == null ? '' : replacement);
+  let replaced = 0;
+  window._inBatchEdit = true;
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const m = matches[i];
+    if (m.startNode === m.endNode && m.startNode.nodeType === 3) {
+      if (m.endOffset <= m.startOffset) continue;
+      const v = m.startNode.nodeValue;
+      m.startNode.nodeValue = v.slice(0, m.startOffset) + rep + v.slice(m.endOffset);
+      replaced++;
+    } else if (m.startNode.nodeType === 3) {
+      const checkRange = _matchToRange(m);
+      if (checkRange.collapsed) continue;
+      const tailRange = document.createRange();
+      tailRange.setStart(m.startNode, m.startNode.nodeValue.length);
+      tailRange.setEnd(m.endNode, m.endOffset);
+      tailRange.deleteContents();
+      const v = m.startNode.nodeValue;
+      m.startNode.nodeValue = v.slice(0, m.startOffset) + rep;
+      replaced++;
+    } else {
+      const range = _matchToRange(m);
+      if (range.collapsed) continue;
+      range.deleteContents();
+      range.insertNode(document.createTextNode(rep));
+      replaced++;
+    }
+  }
+  if (replaced > 0 && beforeSel)
+    _restoreSelectionPath(ed, beforeSel);
+  const afterHtml = ed.innerHTML;
+  const afterSel = _captureSelectionPath(ed) || beforeSel;
+  if (replaced > 0) {
+    _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
+    window._lastSnapHtml = afterHtml;
+    window._lastSnapSel = afterSel;
+  }
+  bumpRevision(true);
+  window._inBatchEdit = false;
+  window._selRev++;
+  return { replaced: replaced };
+}
+
 function applyTheme(t) {
   if (!t) return;
   const root = document.documentElement;
+  Array.from(root.classList).forEach(function(c) { if (c.indexOf('theme-') === 0) root.classList.remove(c); });
+  if (t.id) root.classList.add('theme-' + t.id);
   const desk = t.desk || t.pageBg || '#3C2F2F';
   const pageBg = t.pageAsObject ? (t.pageBg || '#F5E8C7') : desk;
   root.style.setProperty('--desk', desk);
@@ -452,14 +1355,170 @@ function applyFontSize(pt) {
   document.execCommand('fontSize', false, '7');
   convertFontSizeMarkers(pt);
   applyInlineToSelection('fontSize', pt + 'pt');
-  window.monasteryDirty = true;
+  bumpRevision(true);
+  window._selRev++;
 }
 
 function applyFontFamily(name) {
   document.execCommand('styleWithCSS', false, true);
   document.execCommand('fontName', false, name);
   applyInlineToSelection('fontFamily', name);
-  window.monasteryDirty = true;
+  bumpRevision(true);
+  window._selRev++;
+}
+
+function _nodeInList(node, editor) {
+  let n = node;
+  if (n && n.nodeType === Node.TEXT_NODE)
+    n = n.parentElement;
+  while (n && n !== editor) {
+    const tag = n.tagName;
+    if (tag === 'LI' || tag === 'UL' || tag === 'OL')
+      return true;
+    n = n.parentElement;
+  }
+  return false;
+}
+
+function _isAtStartOfNode(container, offset, ancestor) {
+  if (offset !== 0) return false;
+  let cur = container;
+  while (cur && cur !== ancestor) {
+    if (cur.previousSibling) return false;
+    cur = cur.parentNode;
+  }
+  return cur === ancestor;
+}
+
+function _topLevelSelectedNodes(ed, range) {
+  const out = [];
+  if (!ed || !range) return out;
+  if (range.collapsed) {
+    let n = range.startContainer;
+    if (n === ed) {
+      const ch = ed.childNodes[range.startOffset] || ed.childNodes[range.startOffset - 1];
+      if (ch) out.push(ch);
+      return out;
+    }
+    while (n && n.parentNode !== ed) n = n.parentNode;
+    if (n) out.push(n);
+    return out;
+  }
+  const children = Array.from(ed.childNodes);
+  for (let i = 0; i < children.length; i++) {
+    const ch = children[i];
+    if (ch.nodeType === 3 && !ch.nodeValue.trim()) continue;
+    let intersects = false;
+    try {
+      intersects = range.intersectsNode(ch);
+    } catch (e) {
+      intersects = false;
+    }
+    if (!intersects) continue;
+    if (_isAtStartOfNode(range.endContainer, range.endOffset, ch)) continue;
+    if (range.startContainer === ch && range.startOffset === (ch.nodeType === 3 ? ch.nodeValue.length : ch.childNodes.length))
+      continue;
+    out.push(ch);
+  }
+  return out;
+}
+
+function applyBlockStyle(tag) {
+  const t = String(tag || 'p').toLowerCase();
+  if (t !== 'p' && t !== 'h1' && t !== 'h2' && t !== 'h3') return false;
+  const ed = document.getElementById('editor');
+  if (!ed) return false;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return false;
+  const origRange = sel.getRangeAt(0);
+  if (!ed.contains(origRange.commonAncestorContainer)) return false;
+
+  const wasCollapsed = origRange.collapsed;
+  const topNodes = _topLevelSelectedNodes(ed, origRange);
+  if (!topNodes.length) return false;
+
+  const skipTags = { UL:1, OL:1, TABLE:1, HR:1 };
+  const styleableTags = { P:1, DIV:1, H1:1, H2:1, H3:1, H4:1, H5:1, H6:1, BLOCKQUOTE:1 };
+
+  _syncPendingTypingSnapshot();
+  const beforeHtml = ed.innerHTML;
+  const beforeSel = _captureSelectionPath(ed);
+  let eligibleCount = 0;
+  let changed = false;
+  const styledEls = [];
+
+  for (let i = 0; i < topNodes.length; i++) {
+    const node = topNodes[i];
+    if (node.nodeType === 1) {
+      const upper = node.tagName;
+      if (skipTags[upper]) continue;
+      if (!styleableTags[upper]) continue;
+      eligibleCount++;
+      if (upper.toLowerCase() === t) {
+        styledEls.push(node);
+        continue;
+      }
+      const rep = document.createElement(t);
+      const st = node.getAttribute('style');
+      if (st) rep.setAttribute('style', st);
+      while (node.firstChild) rep.appendChild(node.firstChild);
+      ed.replaceChild(rep, node);
+      styledEls.push(rep);
+      changed = true;
+    } else if (node.nodeType === 3 && node.nodeValue.trim().length > 0) {
+      eligibleCount++;
+      const rep = document.createElement(t);
+      ed.insertBefore(rep, node);
+      rep.appendChild(node);
+      styledEls.push(rep);
+      changed = true;
+    }
+  }
+
+  if (eligibleCount === 0) return false;
+
+  if (styledEls.length > 0) {
+    ed.focus();
+    const newRange = document.createRange();
+    if (wasCollapsed && styledEls.length === 1) {
+      newRange.selectNodeContents(styledEls[0]);
+      newRange.collapse(true);
+    } else {
+      newRange.setStart(styledEls[0], 0);
+      const last = styledEls[styledEls.length - 1];
+      newRange.setEnd(last, last.childNodes.length);
+    }
+    sel.removeAllRanges();
+    sel.addRange(newRange);
+  }
+
+  if (changed) {
+    const afterHtml = ed.innerHTML;
+    const afterSel = _captureSelectionPath(ed);
+    window._inBatchEdit = true;
+    _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
+    window._lastSnapHtml = afterHtml;
+    window._lastSnapSel = afterSel;
+    bumpRevision(true);
+    window._inBatchEdit = false;
+    window._selRev++;
+  }
+  return true;
+}
+
+function getSelectionBlockTag() {
+  const ed = document.getElementById('editor');
+  const el = selectionFontElement();
+  let n = el;
+  while (n && n !== ed) {
+    const t = n.tagName;
+    if (t === 'H1' || t === 'H2' || t === 'H3')
+      return t.toLowerCase();
+    if (t === 'P' || t === 'DIV' || t === 'LI')
+      return 'p';
+    n = n.parentElement;
+  }
+  return 'p';
 }
 
 function parseFontFamilyTokens(stack) {
@@ -531,9 +1590,22 @@ function styleProbeElement(el) {
   return inner || el;
 }
 
-function fontInfoFromElement(el) {
+function caretFontElement() {
+  const editor = document.getElementById('editor');
+  const el = selectionFontElement();
+  if (!el || el === editor) return editor;
+  let n = el;
+  while (n && n !== editor) {
+    if (n.style && (n.style.fontFamily || n.style.fontSize))
+      return n;
+    n = n.parentElement;
+  }
+  return el;
+}
+
+function fontInfoFromElement(el, probeDescendants) {
   const info = { family: '', pt: 0 };
-  const probe = styleProbeElement(el);
+  const probe = probeDescendants ? styleProbeElement(el) : el;
   if (!probe) return info;
   try {
     const cs = getComputedStyle(probe);
@@ -550,14 +1622,28 @@ function fontInfoFromElement(el) {
 }
 
 function getSelectionFont() {
-  return fontInfoFromElement(selectionFontElement());
+  const info = fontInfoFromElement(caretFontElement(), false);
+  info.block = getSelectionBlockTag();
+  return info;
+}
+
+function pollEditorSnapshot(wantSel) {
+  const wc = getWordCount();
+  const dirty = !!window.monasteryDirty;
+  const rev = window._monasteryRev;
+  let sel = null;
+  if (wantSel && window._selRev !== window._lastPolledSelRev) {
+    window._lastPolledSelRev = window._selRev;
+    sel = getSelectionFont();
+  }
+  return [wc, dirty, rev, sel];
 }
 
 function getHeadingFont() {
   const editor = document.getElementById('editor');
   const heading = editor ? editor.querySelector('h1, h2, h3, h4, h5, h6') : null;
   const probe = heading ? styleProbeElement(heading) : editor;
-  const info = fontInfoFromElement(probe);
+  const info = fontInfoFromElement(probe, !!heading);
   info.found = !!heading;
   if (probe && probe.nodeType === Node.ELEMENT_NODE) {
     try {
@@ -568,7 +1654,7 @@ function getHeadingFont() {
       sel.addRange(range);
     } catch (e) {}
   }
-  const caret = fontInfoFromElement(selectionFontElement());
+  const caret = fontInfoFromElement(caretFontElement(), false);
   info.caretFamily = caret.family;
   info.caretPt = caret.pt;
   return info;
@@ -635,9 +1721,64 @@ function sanitizePasted(root) {
 
 (function setupEditor() {
   const ed = document.getElementById('editor');
-  const mark = function() { if (!window._loading) window.monasteryDirty = true; };
-  ed.addEventListener('input', mark);
-  ed.addEventListener('keyup', mark);
+  _resetUndoTimeline(ed.innerHTML);
+  ed.addEventListener('beforeinput', function() {
+    if (window._inUndoRedo || window._inBatchEdit || window._inExecCmd)
+      return;
+    if (ed.innerHTML === window._lastSnapHtml)
+      window._lastSnapSel = _captureSelectionPath(ed);
+  });
+  const onUserInput = function(e) {
+    if (window._inUndoRedo || window._inBatchEdit || window._inExecCmd) {
+      bumpRevision(true);
+      return;
+    }
+    const curHtml = ed.innerHTML;
+    if (curHtml !== window._lastSnapHtml) {
+      const now = Date.now();
+      const itype = (e && e.inputType) ? e.inputType : 'insertText';
+      const curSel = _captureSelectionPath(ed);
+      const cur = (window._undoIdx > 0 && window._undoIdx < window._undoStates.length)
+        ? window._undoStates[window._undoIdx] : null;
+      if (cur && cur.typing && cur.inputType === itype && (now - cur.ts) < 750) {
+        _truncateRedoStates();
+        const nb = curHtml.length * 2;
+        window._undoBytes += (nb - cur.bytes);
+        cur.html = curHtml;
+        cur.bytes = nb;
+        cur.sel = curSel;
+        cur.ts = now;
+        _trimUndoTimeline();
+      } else {
+        _pushSnapshotUndo(window._lastSnapHtml, curHtml, window._lastSnapSel, curSel, {
+          typing: true,
+          inputType: itype,
+          ts: now
+        });
+      }
+      window._lastSnapHtml = curHtml;
+      window._lastSnapSel = curSel;
+    }
+    bumpRevision(true);
+  };
+  ed.addEventListener('input', onUserInput);
+  ed.addEventListener('keydown', function(e) {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const k = (e.key || '').toLowerCase();
+      if (k === 'z' && !e.shiftKey) {
+        if (window._undoIdx > 0 || ed.innerHTML !== window._lastSnapHtml) {
+          e.preventDefault();
+          execCommand('undo');
+        }
+      } else if (k === 'y' || (k === 'z' && e.shiftKey)) {
+        if (window._undoIdx >= 0 && window._undoIdx + 1 < window._undoStates.length) {
+          e.preventDefault();
+          execCommand('redo');
+        }
+      }
+    }
+  });
+  /* FORK:quire-pagebreak BEGIN: Enter on a page break moves below it */
   ed.addEventListener('keydown', function(e) {
     if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
     const sel = window.getSelection();
@@ -647,6 +1788,9 @@ function sanitizePasted(root) {
     const pb = node && node.closest ? node.closest('.page-break') : null;
     if (!pb) return;
     e.preventDefault();
+    _syncPendingTypingSnapshot();
+    const beforeHtml = ed.innerHTML;
+    const beforeSel = _captureSelectionPath(ed);
     let after = pb.nextElementSibling;
     if (!after || after.classList.contains('page-break')) {
       after = document.createElement('div');
@@ -661,20 +1805,32 @@ function sanitizePasted(root) {
     r.collapse(true);
     sel.removeAllRanges();
     sel.addRange(r);
-    if (!window._loading) window.monasteryDirty = true;
+    const afterHtml = ed.innerHTML;
+    if (afterHtml !== beforeHtml) {
+      const afterSel = _captureSelectionPath(ed);
+      window._inBatchEdit = true;
+      _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
+      window._lastSnapHtml = afterHtml;
+      window._lastSnapSel = afterSel;
+      bumpRevision(true);
+      window._inBatchEdit = false;
+    }
+    window._selRev++;
   });
-  ed.addEventListener('click', function(e) {
+  /* FORK:quire-pagebreak END */
+  ed.addEventListener('drop', function() { setTimeout(function() { onUserInput({ inputType: 'drop' }); }, 0); });
+  document.addEventListener('selectionchange', function() { window._selRev++; });
+  const handleCheckboxToggle = function(e) {
     if (!e.target || !e.target.matches || !e.target.matches('input[type=checkbox]'))
       return;
     syncTaskState(e.target);
-    if (!window._loading) window.monasteryDirty = true;
-  });
-  ed.addEventListener('change', function(e) {
-    if (!e.target || !e.target.matches || !e.target.matches('input[type=checkbox]'))
-      return;
-    syncTaskState(e.target);
-    if (!window._loading) window.monasteryDirty = true;
-  });
+    window._inBatchEdit = true;
+    window._lastSnapHtml = ed.innerHTML;
+    bumpRevision(true);
+    window._inBatchEdit = false;
+  };
+  ed.addEventListener('click', handleCheckboxToggle);
+  ed.addEventListener('change', handleCheckboxToggle);
   ed.addEventListener('paste', function(e) {
     if (!e.clipboardData) return;
     const html = e.clipboardData.getData('text/html');
@@ -682,15 +1838,13 @@ function sanitizePasted(root) {
     if (!html && !text) return;
     e.preventDefault();
     if (!html) {
-      document.execCommand('insertText', false, text);
-      window.monasteryDirty = true;
+      execCommand('insertText', text);
       return;
     }
     const tmp = document.createElement('div');
     tmp.innerHTML = html;
     sanitizePasted(tmp);
-    document.execCommand('insertHTML', false, tmp.innerHTML || text);
-    window.monasteryDirty = true;
+    execCommand('insertHTML', tmp.innerHTML || text);
   });
 })();
 </script>

@@ -57,6 +57,9 @@ private slots:
     void onFind();
     void onFindNext();
     void onFindPrevious();
+    void onReplaceInScene();
+    void onReplaceAllInScene();
+    void onShowReplace();
     void onRenameItem();
     void onDeleteItem();
     void onMoveUp();
@@ -82,7 +85,7 @@ private slots:
     void onTreeSelectionChanged(const QItemSelection &selected, const QItemSelection &deselected);
     void onBinderContextMenu(const QPoint &pos);
     void onFileRenamed(const QString &path, const QString &oldName, const QString &newName);
-    void applyTheme(ThemeId id);
+    void applyTheme(ThemeId id, bool persist = true);
 
 private:
     void createActions();
@@ -176,6 +179,7 @@ private:
     QLabel *m_dirtyLabel = nullptr;
     int m_manuscriptWordCount = 0;
     QActionGroup *m_themeGroup = nullptr;
+    QAction *m_followBushidosAction = nullptr;
     Theme m_currentTheme;
 
     QAction *m_newProjectAction = nullptr;
@@ -237,6 +241,9 @@ private:
     QDialog *m_findDialog = nullptr;
     QLineEdit *m_findEdit = nullptr;
     QCheckBox *m_findManuscriptCheck = nullptr;
+    QLineEdit *m_replaceEdit = nullptr;
+    QLabel *m_replaceStatus = nullptr;
+    QAction *m_replaceAction = nullptr;
     QString m_findNeedle;
     QString m_findScene;
     bool m_findHadHit = false;
