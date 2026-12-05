@@ -87,6 +87,6 @@ If CMake cannot find WebEngineWidgets: `sudo apt install qt6-webengine-dev`.
 
 ## Status
 
-0.3.30. New Project = type a title; Quire makes Title.qr in Manuscripts. Compile also writes `manuscript.pdf` (5×8 paperback interior). File→Print stays CUPS/Brother; Print Current Scene… is the one-page editor print. Usable for a real draft.
+0.3.35. New Project = type a title; Quire makes Title.qr in Manuscripts. Compile also writes `manuscript.pdf` (5×8 paperback interior). File→Print stays CUPS/Brother; Print Current Scene… is the one-page editor print. Usable for a real draft.
 
 Not a corkboard. Not a port of someone else’s app. Linux first.
