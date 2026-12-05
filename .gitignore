@@ -16,3 +16,5 @@ Quire.AppImage.pre-*
 Quire.desktop
 rebuild.sh
 _pdf_preview/
+build-win/
+package-win/

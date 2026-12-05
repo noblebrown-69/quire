@@ -70,6 +70,15 @@ static void setupBundledFonts()
         if (QFileInfo::exists(candidate + QStringLiteral("/Gelasio-Regular.ttf")))
             fontDir = candidate;
     }
+#ifdef Q_OS_WIN
+    // Portable Windows folder ships the Gelasio faces next to Quire.exe.
+    if (fontDir.isEmpty()) {
+        const QString candidate = QCoreApplication::applicationDirPath()
+            + QStringLiteral("/fonts/gelasio");
+        if (QFileInfo::exists(candidate + QStringLiteral("/Gelasio-Regular.ttf")))
+            fontDir = candidate;
+    }
+#endif
     if (fontDir.isEmpty()) {
         fontDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
             + QStringLiteral("/fonts/gelasio");
@@ -94,6 +103,7 @@ static void setupBundledFonts()
         }
     }
 
+#ifndef Q_OS_WIN  // fontconfig is Linux-only; Windows uses addApplicationFont below
     const QString confPath = fontDir + QStringLiteral("/fonts.conf");
     {
         QFile conf(confPath);
@@ -119,6 +129,7 @@ static void setupBundledFonts()
     }
     if (QFileInfo::exists(confPath))
         qputenv("FONTCONFIG_FILE", confPath.toLocal8Bit());
+#endif
 
     const QStringList ttf = {
         QStringLiteral("Gelasio-Regular.ttf"),
@@ -312,6 +323,15 @@ int main(int argc, char *argv[])
 
     ensureSpellcheckDictionariesPath(argc, argv);
     QApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    {   // Bundled PDF helpers (poppler pdfinfo/pdfseparate/pdfunite, Ghostscript as gs.exe).
+        const QString tools = QCoreApplication::applicationDirPath() + QStringLiteral("/tools");
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", QDir::toNativeSeparators(tools).toLocal8Bit() + ';'
+                        + QDir::toNativeSeparators(tools + QStringLiteral("/gs/bin")).toLocal8Bit()
+                        + (path.isEmpty() ? QByteArray() : ';' + path));
+    }
+#endif
     setupBundledFonts();
     app.setApplicationName(QStringLiteral("Quire"));
     app.setApplicationVersion(QStringLiteral(QUIRE_VERSION));
