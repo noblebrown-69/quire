@@ -1,5 +1,5 @@
 #ifndef QUIRE_VERSION
-#define QUIRE_VERSION "0.3.35"
+#define QUIRE_VERSION "0.3.36"
 #endif
 #include <QApplication>
 #include <QCoreApplication>

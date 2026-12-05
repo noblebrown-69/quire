@@ -87,6 +87,16 @@ If CMake cannot find WebEngineWidgets: `sudo apt install qt6-webengine-dev`.
 
 ## Status
 
-0.3.35. New Project = type a title; Quire makes Title.qr in Manuscripts. Compile also writes `manuscript.pdf` (5×8 paperback interior). File→Print stays CUPS/Brother; Print Current Scene… is the one-page editor print. Usable for a real draft.
+0.3.36. New Project = type a title; Quire makes Title.qr in Manuscripts. Compile also writes `manuscript.pdf` (5×8 paperback interior). File→Print stays CUPS/Brother; Print Current Scene… is the one-page editor print. Usable for a real draft.
 
 Not a corkboard. Not a port of someone else’s app. Linux first.
+
+## Windows (0.3.36)
+
+Quire also runs on Windows 10/11 (x64) as a portable folder: unzip `Quire-0.3.36-windows-x86_64.zip` anywhere (Dropbox works) and run `Quire.exe`. No installer, no admin rights, the VC++ runtime is included.
+
+- Same binder, editor, EPUB3 + Kindle DOCX compile, Find and Scrivener import. New novels land in `Dropbox\Quire\Manuscripts` under your user folder, or `..\Manuscripts` next to the portable folder.
+- Printing uses the standard Windows print dialog and prints straight to the chosen printer; Linux keeps CUPS/`lp`.
+- The paperback PDF uses the poppler and Ghostscript tools bundled in `tools\` (GPL/AGPL, see `tools\licenses`).
+- Gelasio is bundled in `fonts\gelasio`.
+- Build it yourself with `build-windows.cmd` (portable MSVC 2022, Qt 6.4.2, vcpkg for zlib/minizip/hunspell; see the script header for the PDF tools).
