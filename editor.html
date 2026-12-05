@@ -196,8 +196,17 @@ window._lastPolledSelRev = 0;
 window._undoStates = [];
 window._undoIdx = -1;
 window._undoBytes = 0;
-const _UNDO_MAX_STATES = 50;
-const _UNDO_MAX_BYTES = 16 * 1024 * 1024;
+window._undoCurHtml = '';
+window._typingRun = null;
+// Undo history stores deltas, not full copies: only the current state's HTML is
+// kept whole, and every step stores the hunks that turn the previous state into
+// it. A keystroke in a 3 MB book costs a few bytes; a Replace All costs about
+// the size of the matched text. Memory stays bounded by the caps below.
+const _UNDO_MAX_STATES = 200;                   // steps kept at most
+const _UNDO_MIN_STATES = 10;                    // steps kept even past the soft byte cap
+const _UNDO_MAX_BYTES = 32 * 1024 * 1024;       // soft cap on stored deltas
+const _UNDO_HARD_MAX_BYTES = 96 * 1024 * 1024;  // never exceeded, whatever the step count
+const _TYPING_IDLE_MS = 750;                    // a typing run ends after this much idle time
 window._inUndoRedo = false;
 window._inBatchEdit = false;
 window._inExecCmd = false;
@@ -210,6 +219,118 @@ const _BLOCK_TAGS = {
   BLOCKQUOTE:1, PRE:1, HR:1, BR:1, SECTION:1, ARTICLE:1
 };
 
+function _commonPrefixLen(a, b) {
+  const n = Math.min(a.length, b.length);
+  let lo = 0;
+  let step = 4096;
+  while (lo + step <= n && a.substr(lo, step) === b.substr(lo, step)) lo += step;
+  while (step > 1) {
+    step = step >> 1;
+    while (lo + step <= n && a.substr(lo, step) === b.substr(lo, step)) lo += step;
+  }
+  while (lo < n && a.charCodeAt(lo) === b.charCodeAt(lo)) lo++;
+  return lo;
+}
+
+function _commonSuffixLen(a, b, maxLen) {
+  const n = Math.min(maxLen, a.length, b.length);
+  let k = 0;
+  let step = 4096;
+  const la = a.length, lb = b.length;
+  while (k + step <= n && a.substr(la - k - step, step) === b.substr(lb - k - step, step)) k += step;
+  while (step > 1) {
+    step = step >> 1;
+    while (k + step <= n && a.substr(la - k - step, step) === b.substr(lb - k - step, step)) k += step;
+  }
+  while (k < n && a.charCodeAt(la - k - 1) === b.charCodeAt(lb - k - 1)) k++;
+  return k;
+}
+
+const _DIFF_TOKEN_RE = /[^\s<>&;"=\/]+|[\s<>&;"=\/]+/g;
+const _DIFF_WINDOW = 48;
+
+// Hunks: parallel arrays P (offset in the old string), D (old text), I (new text).
+function _applyPatchForward(oldStr, p) {
+  const out = [];
+  let last = 0;
+  for (let h = 0; h < p.P.length; h++) {
+    out.push(oldStr.slice(last, p.P[h]), p.I[h]);
+    last = p.P[h] + p.D[h].length;
+  }
+  out.push(oldStr.slice(last));
+  return out.join('');
+}
+
+function _applyPatchReverse(newStr, p) {
+  const out = [];
+  let last = 0;
+  let delta = 0;
+  for (let h = 0; h < p.P.length; h++) {
+    const pn = p.P[h] + delta;
+    out.push(newStr.slice(last, pn), p.D[h]);
+    last = pn + p.I[h].length;
+    delta += p.I[h].length - p.D[h].length;
+  }
+  out.push(newStr.slice(last));
+  return out.join('');
+}
+
+function _patchBytes(p) {
+  let b = 64;
+  for (let h = 0; h < p.P.length; h++) b += (p.D[h].length + p.I[h].length) * 2 + 24;
+  return b;
+}
+
+function _diffHtml(a, b) {
+  const pre = _commonPrefixLen(a, b);
+  const suf = _commonSuffixLen(a, b, Math.min(a.length, b.length) - pre);
+  const midA = a.slice(pre, a.length - suf);
+  const midB = b.slice(pre, b.length - suf);
+  const single = { P: [pre], D: [midA], I: [midB] };
+  if (midA.length + midB.length < 4096) return single;
+  const ta = midA.match(_DIFF_TOKEN_RE) || [];
+  const tb = midB.match(_DIFF_TOKEN_RE) || [];
+  const na = ta.length, nb = tb.length;
+  const P = [], D = [], I = [];
+  let i = 0, j = 0, posA = pre, budget = 4000000;
+  const same3 = function(x, y) {
+    for (let k = 0; k < 3; k++) {
+      const ex = x + k >= na, ey = y + k >= nb;
+      if (ex || ey) return ex && ey;
+      if (ta[x + k] !== tb[y + k]) return false;
+    }
+    return true;
+  };
+  while (i < na && j < nb) {
+    if (ta[i] === tb[j]) { posA += ta[i].length; i++; j++; continue; }
+    let fx = -1, fy = -1;
+    for (let k = 1; k <= 2 * _DIFF_WINDOW && fx < 0; k++) {
+      for (let x = Math.max(0, k - _DIFF_WINDOW); x <= Math.min(k, _DIFF_WINDOW); x++) {
+        const y = k - x;
+        if (--budget < 0) return single;
+        if (i + x <= na && j + y <= nb && same3(i + x, j + y)) { fx = x; fy = y; break; }
+      }
+    }
+    if (fx < 0) { fx = na - i; fy = nb - j; }
+    const d = ta.slice(i, i + fx).join('');
+    const ins = tb.slice(j, j + fy).join('');
+    const hl = P.length - 1;
+    if (hl >= 0 && P[hl] + D[hl].length === posA) { D[hl] += d; I[hl] += ins; }
+    else { P.push(posA); D.push(d); I.push(ins); }
+    posA += d.length; i += fx; j += fy;
+  }
+  if (i < na || j < nb) {
+    const d = ta.slice(i).join(''), ins = tb.slice(j).join('');
+    const hl = P.length - 1;
+    if (hl >= 0 && P[hl] + D[hl].length === posA) { D[hl] += d; I[hl] += ins; }
+    else { P.push(posA); D.push(d); I.push(ins); }
+  }
+  const p = { P: P, D: D, I: I };
+  // Never trust the hunks blindly: they must reproduce both sides exactly.
+  if (_applyPatchForward(a, p) !== b || _applyPatchReverse(b, p) !== a) return single;
+  return p;
+}
+
 function _truncateRedoStates() {
   if (window._undoIdx < 0) return;
   while (window._undoStates.length - 1 > window._undoIdx) {
@@ -220,10 +341,16 @@ function _truncateRedoStates() {
 }
 
 function _trimUndoTimeline() {
-  while ((window._undoStates.length > _UNDO_MAX_STATES || window._undoBytes > _UNDO_MAX_BYTES)
-         && window._undoStates.length > 2 && window._undoIdx > 0) {
-    const dropped = window._undoStates.shift();
-    window._undoBytes -= dropped.bytes;
+  const steps = function() { return window._undoStates.length - 1; };
+  while (window._undoStates.length > 2 && window._undoIdx > 0
+         && (steps() > _UNDO_MAX_STATES
+             || window._undoBytes > _UNDO_HARD_MAX_BYTES
+             || (window._undoBytes > _UNDO_MAX_BYTES && steps() > _UNDO_MIN_STATES))) {
+    window._undoStates.shift();
+    const base = window._undoStates[0];
+    window._undoBytes -= base.bytes;
+    base.patch = null;
+    base.bytes = 0;
     window._undoIdx--;
   }
   if (window._undoBytes < 0) window._undoBytes = 0;
@@ -231,22 +358,18 @@ function _trimUndoTimeline() {
 
 function _resetUndoTimeline(html) {
   const h = String(html || '');
-  const b = h.length * 2;
-  window._undoStates = [{
-    html: h,
-    sel: null,
-    bytes: b,
-    typing: false,
-    inputType: '',
-    ts: 0
-  }];
+  if (window._typingRun && window._typingRun.timer) clearTimeout(window._typingRun.timer);
+  window._typingRun = null;
+  window._undoStates = [{ patch: null, sel: null, bytes: 0, typing: false, inputType: '', ts: 0 }];
   window._undoIdx = 0;
-  window._undoBytes = b;
+  window._undoBytes = 0;
+  window._undoCurHtml = h;
   window._lastSnapHtml = h;
   window._lastSnapSel = null;
 }
 
 function getUndoHistoryStats() {
+  _syncPendingTypingSnapshot();
   const n = window._undoStates.length;
   const idx = window._undoIdx;
   return {
@@ -254,7 +377,12 @@ function getUndoHistoryStats() {
     undoDepth: idx > 0 ? idx : 0,
     redoDepth: (idx >= 0 && n > idx + 1) ? (n - 1 - idx) : 0,
     totalBytes: window._undoBytes,
-    maxBytes: _UNDO_MAX_BYTES,
+    maxBytes: _UNDO_HARD_MAX_BYTES,
+    softMaxBytes: _UNDO_MAX_BYTES,
+    maxStates: _UNDO_MAX_STATES,
+    minStates: _UNDO_MIN_STATES,
+    currentDocBytes: (window._undoCurHtml || '').length * 2,
+    storage: 'delta',
     deduplicated: true
   };
 }
@@ -365,37 +493,91 @@ function _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel, meta) {
   const cur = window._undoStates[window._undoIdx];
   if (cur) {
     if (beforeSel) cur.sel = beforeSel;
-    if (cur.html !== beforeHtml) {
-      const nb = beforeHtml.length * 2;
-      window._undoBytes += (nb - cur.bytes);
-      cur.html = beforeHtml;
-      cur.bytes = nb;
+    if (window._undoCurHtml !== beforeHtml) {
+      // The page changed outside the timeline (e.g. a checkbox tick): fold that
+      // change into the current step so undo lands exactly on beforeHtml.
+      if (window._undoIdx > 0 && cur.patch) {
+        const prev = _applyPatchReverse(window._undoCurHtml, cur.patch);
+        window._undoBytes -= cur.bytes;
+        cur.patch = _diffHtml(prev, beforeHtml);
+        cur.bytes = _patchBytes(cur.patch);
+        window._undoBytes += cur.bytes;
+      }
+      window._undoCurHtml = beforeHtml;
     }
   }
-  const afterBytes = afterHtml.length * 2;
+  const patch = _diffHtml(beforeHtml, afterHtml);
+  const bytes = _patchBytes(patch);
   window._undoStates.push({
-    html: afterHtml,
+    patch: patch,
     sel: afterSel || null,
-    bytes: afterBytes,
+    bytes: bytes,
     typing: !!(meta && meta.typing),
     inputType: (meta && meta.inputType) ? meta.inputType : '',
     ts: (meta && meta.ts) ? meta.ts : 0
   });
   window._undoIdx = window._undoStates.length - 1;
-  window._undoBytes += afterBytes;
+  window._undoCurHtml = afterHtml;
+  window._undoBytes += bytes;
   _trimUndoTimeline();
 }
 
+// Typing is snapshotted lazily: a keystroke only marks the run as pending; the
+// page is serialized once when the run ends (idle, a different kind of edit,
+// or any other command), instead of twice per key.
+function _flushTypingRun(amend) {
+  const run = window._typingRun;
+  if (!run) return null;
+  if (run.timer) clearTimeout(run.timer);
+  window._typingRun = null;
+  const ed = document.getElementById('editor');
+  if (!ed) return null;
+  const cur = ed.innerHTML;
+  if (cur !== window._lastSnapHtml) {
+    const curSel = _captureSelectionPath(ed);
+    const last = window._undoStates[window._undoIdx];
+    if (amend && last && last.patch && last.typing && last.inputType === run.type
+        && window._undoIdx === window._undoStates.length - 1
+        && window._undoCurHtml === window._lastSnapHtml
+        && (run.ts - last.ts) < _TYPING_IDLE_MS) {
+      // Same kind of edit straight after the last one: grow that step.
+      const prev = _applyPatchReverse(window._undoCurHtml, last.patch);
+      window._undoBytes -= last.bytes;
+      last.patch = _diffHtml(prev, cur);
+      last.bytes = _patchBytes(last.patch);
+      window._undoBytes += last.bytes;
+      last.sel = curSel;
+      last.ts = run.ts;
+      window._undoCurHtml = cur;
+      _trimUndoTimeline();
+      window._lastSnapHtml = cur;
+      window._lastSnapSel = curSel;
+      return cur;
+    }
+    _pushSnapshotUndo(window._lastSnapHtml, cur, run.beforeSel || window._lastSnapSel, curSel, {
+      typing: true,
+      inputType: run.type,
+      ts: run.ts
+    });
+    window._lastSnapHtml = cur;
+    window._lastSnapSel = curSel;
+  }
+  return cur;
+}
+
+// Bring the timeline up to date with the page; returns the page HTML.
 function _syncPendingTypingSnapshot() {
   const ed = document.getElementById('editor');
-  if (!ed) return;
-  const cur = ed.innerHTML;
+  if (!ed) return '';
+  const flushed = _flushTypingRun();
+  const cur = (flushed !== null) ? flushed : ed.innerHTML;
   if (cur !== window._lastSnapHtml) {
     const curSel = _captureSelectionPath(ed);
     _pushSnapshotUndo(window._lastSnapHtml, cur, window._lastSnapSel, curSel);
     window._lastSnapHtml = cur;
     window._lastSnapSel = curSel;
   }
+  return cur;
 }
 
 function computeWordCountFast(root) {
@@ -688,8 +870,7 @@ function _buildTableGrid(table) {
 function _commitTableReplace(table, newNodeOrHtml, focusRowIdx, focusColIdx) {
   const ed = document.getElementById('editor');
   if (!ed || !table || !table.parentNode) return false;
-  _syncPendingTypingSnapshot();
-  const beforeHtml = ed.innerHTML;
+  const beforeHtml = _syncPendingTypingSnapshot();
   const beforeSel = _captureSelectionPath(ed);
   const parent = table.parentNode;
 
@@ -890,21 +1071,37 @@ function tableOp(op) {
 
   return false;
 }
+function _stepUndoTimeline(dir) {
+  const ed = document.getElementById('editor');
+  let html;
+  let target;
+  if (dir < 0) {
+    const cur = window._undoStates[window._undoIdx];
+    html = _applyPatchReverse(window._undoCurHtml, cur.patch);
+    window._undoIdx--;
+    target = window._undoStates[window._undoIdx];
+  } else {
+    target = window._undoStates[window._undoIdx + 1];
+    html = _applyPatchForward(window._undoCurHtml, target.patch);
+    window._undoIdx++;
+  }
+  window._undoCurHtml = html;
+  window._inUndoRedo = true;
+  _restoreSnapshotHtml(html, target.sel);
+  const actual = ed ? ed.innerHTML : html;
+  window._lastSnapHtml = (actual === html) ? html : actual;
+  window._lastSnapSel = target.sel || null;
+  bumpRevision(true);
+  window._inUndoRedo = false;
+  window._selRev++;
+}
+
 function execCommand(cmd, val) {
   const ed = document.getElementById('editor');
   if (cmd === 'undo') {
-    if (ed && ed.innerHTML !== window._lastSnapHtml)
-      _syncPendingTypingSnapshot();
+    _syncPendingTypingSnapshot();
     if (window._undoIdx > 0) {
-      window._undoIdx--;
-      const target = window._undoStates[window._undoIdx];
-      window._inUndoRedo = true;
-      _restoreSnapshotHtml(target.html, target.sel);
-      window._lastSnapHtml = ed ? ed.innerHTML : target.html;
-      window._lastSnapSel = target.sel || null;
-      bumpRevision(true);
-      window._inUndoRedo = false;
-      window._selRev++;
+      _stepUndoTimeline(-1);
       return;
     }
     window._inUndoRedo = true;
@@ -919,16 +1116,12 @@ function execCommand(cmd, val) {
     return;
   }
   if (cmd === 'redo') {
+    if (window._typingRun || (ed && ed.innerHTML !== window._lastSnapHtml)) {
+      // New edits since the last step: they already discarded the redo branch.
+      _syncPendingTypingSnapshot();
+    }
     if (window._undoIdx >= 0 && window._undoIdx + 1 < window._undoStates.length) {
-      window._undoIdx++;
-      const target = window._undoStates[window._undoIdx];
-      window._inUndoRedo = true;
-      _restoreSnapshotHtml(target.html, target.sel);
-      window._lastSnapHtml = ed ? ed.innerHTML : target.html;
-      window._lastSnapSel = target.sel || null;
-      bumpRevision(true);
-      window._inUndoRedo = false;
-      window._selRev++;
+      _stepUndoTimeline(1);
       return;
     }
     window._inUndoRedo = true;
@@ -942,8 +1135,7 @@ function execCommand(cmd, val) {
     window._selRev++;
     return;
   }
-  _syncPendingTypingSnapshot();
-  const beforeHtml = ed ? ed.innerHTML : '';
+  const beforeHtml = ed ? _syncPendingTypingSnapshot() : '';
   const beforeSel = _captureSelectionPath(ed);
   window._inExecCmd = true;
   document.execCommand(cmd, false, val);
@@ -989,9 +1181,19 @@ function _needleToPattern(needle) {
 }
 
 function _buildTextMap(root) {
+  // Built from parts and joined once: reading the last char of a growing
+  // string flattens it on every text node, which was quadratic on long books.
   const segments = [];
-  let text = '';
+  const parts = [];
+  let len = 0;
+  let lastCode = -1;
   let needBlockSep = false;
+  const addSep = function() {
+    segments.push({ node: null, start: len, end: len + 1 });
+    parts.push('\n');
+    len += 1;
+    lastCode = 10;
+  };
   function walk(node) {
     for (let child = node.firstChild; child; child = child.nextSibling) {
       const nt = child.nodeType;
@@ -999,56 +1201,54 @@ function _buildTextMap(root) {
         const raw = child.nodeValue;
         if (!raw) continue;
         const val = raw.replace(/\u00a0/g, ' ');
-        if (needBlockSep && text.length > 0 && text.charCodeAt(text.length - 1) !== 10) {
-          segments.push({ node: null, start: text.length, end: text.length + 1 });
-          text += '\n';
-        }
+        if (needBlockSep && len > 0 && lastCode !== 10)
+          addSep();
         needBlockSep = false;
-        const start = text.length;
-        text += val;
-        segments.push({ node: child, start: start, end: text.length });
+        const start = len;
+        parts.push(val);
+        len += val.length;
+        lastCode = val.charCodeAt(val.length - 1);
+        segments.push({ node: child, start: start, end: len });
       } else if (nt === 1) {
         const tag = child.tagName;
         if (tag === 'SCRIPT' || tag === 'STYLE') continue;
         if (tag === 'BR') {
-          segments.push({ node: null, start: text.length, end: text.length + 1 });
-          text += '\n';
+          addSep();
           needBlockSep = false;
           continue;
         }
         const blk = !!_BLOCK_TAGS[tag];
-        if (blk && text.length > 0)
+        if (blk && len > 0)
           needBlockSep = true;
         if (tag !== 'HR' && tag !== 'INPUT')
           walk(child);
-        if (blk && text.length > 0)
+        if (blk && len > 0)
           needBlockSep = true;
       }
     }
   }
   walk(root);
-  return { text: text, segments: segments };
+  return { text: parts.join(''), segments: segments };
 }
 
 function _offsetToPoint(segments, offset, isEnd) {
-  if (!isEnd) {
-    for (let i = 0; i < segments.length; i++) {
-      const seg = segments[i];
-      if (offset >= seg.start && offset < seg.end) {
-        if (!seg.node) return null;
-        return { node: seg.node, offset: offset - seg.start, segIdx: i };
-      }
-    }
-  } else {
-    for (let i = segments.length - 1; i >= 0; i--) {
-      const seg = segments[i];
-      if (offset > seg.start && offset <= seg.end) {
-        if (!seg.node) return null;
-        return { node: seg.node, offset: Math.min(seg.node.nodeValue.length, offset - seg.start), segIdx: i };
-      }
-    }
+  // Segments are contiguous and sorted by start: binary search (was a linear
+  // scan per match, which made Replace All quadratic on long documents).
+  let lo = 0, hi = segments.length - 1, found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const st = segments[mid].start;
+    if (isEnd ? (st < offset) : (st <= offset)) { found = mid; lo = mid + 1; }
+    else hi = mid - 1;
   }
-  return null;
+  if (found < 0) return null;
+  const seg = segments[found];
+  if (!isEnd) {
+    if (!(offset >= seg.start && offset < seg.end) || !seg.node) return null;
+    return { node: seg.node, offset: offset - seg.start, segIdx: found };
+  }
+  if (!(offset > seg.start && offset <= seg.end) || !seg.node) return null;
+  return { node: seg.node, offset: Math.min(seg.node.nodeValue.length, offset - seg.start), segIdx: found };
 }
 
 function _collectMatches(root, needle, matchCase) {
@@ -1083,12 +1283,8 @@ function _collectMatches(root, needle, matchCase) {
       endNode: endPt.node,
       endOffset: endPt.offset
     };
-    try {
-      const checkRange = _matchToRange(candidate);
-      if (checkRange.collapsed) continue;
-    } catch (e) {
-      continue;
-    }
+    // A start point always has a character after it in its own text node, so
+    // the range cannot be collapsed; no throwaway live Range per match.
     matches.push(candidate);
   }
   return matches;
@@ -1177,24 +1373,38 @@ function replaceCurrent(needle, replacement, matchCase) {
 function replaceAllText(needle, replacement, matchCase) {
   const ed = document.getElementById('editor');
   if (!ed || !needle) return { replaced: 0 };
-  _syncPendingTypingSnapshot();
+  const beforeHtml = _syncPendingTypingSnapshot();
   const matches = _collectMatches(ed, needle, !!matchCase);
   if (!matches.length) return { replaced: 0 };
-  const beforeHtml = ed.innerHTML;
   const beforeSel = _captureSelectionPath(ed);
   const rep = String(replacement == null ? '' : replacement);
   let replaced = 0;
   window._inBatchEdit = true;
-  for (let i = matches.length - 1; i >= 0; i--) {
+  // One pass, back to front. Matches inside a single text node are grouped so
+  // each node's text is rebuilt once, however many matches it holds.
+  let i = matches.length - 1;
+  while (i >= 0) {
     const m = matches[i];
     if (m.startNode === m.endNode && m.startNode.nodeType === 3) {
-      if (m.endOffset <= m.startOffset) continue;
-      const v = m.startNode.nodeValue;
-      m.startNode.nodeValue = v.slice(0, m.startOffset) + rep + v.slice(m.endOffset);
-      replaced++;
-    } else if (m.startNode.nodeType === 3) {
-      const checkRange = _matchToRange(m);
-      if (checkRange.collapsed) continue;
+      const node = m.startNode;
+      const v = node.nodeValue;
+      const parts = [];
+      let tailStart = v.length;
+      while (i >= 0 && matches[i].startNode === node && matches[i].endNode === node) {
+        const mm = matches[i];
+        if (mm.endOffset > mm.startOffset && mm.endOffset <= tailStart) {
+          parts.push(v.slice(mm.endOffset, tailStart), rep);
+          tailStart = mm.startOffset;
+          replaced++;
+        }
+        i--;
+      }
+      parts.push(v.slice(0, tailStart));
+      parts.reverse();
+      node.nodeValue = parts.join('');
+      continue;
+    }
+    if (m.startNode.nodeType === 3) {
       const tailRange = document.createRange();
       tailRange.setStart(m.startNode, m.startNode.nodeValue.length);
       tailRange.setEnd(m.endNode, m.endOffset);
@@ -1204,17 +1414,19 @@ function replaceAllText(needle, replacement, matchCase) {
       replaced++;
     } else {
       const range = _matchToRange(m);
-      if (range.collapsed) continue;
-      range.deleteContents();
-      range.insertNode(document.createTextNode(rep));
-      replaced++;
+      if (!range.collapsed) {
+        range.deleteContents();
+        range.insertNode(document.createTextNode(rep));
+        replaced++;
+      }
     }
+    i--;
   }
   if (replaced > 0 && beforeSel)
     _restoreSelectionPath(ed, beforeSel);
-  const afterHtml = ed.innerHTML;
-  const afterSel = _captureSelectionPath(ed) || beforeSel;
   if (replaced > 0) {
+    const afterHtml = ed.innerHTML;
+    const afterSel = _captureSelectionPath(ed) || beforeSel;
     _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
     window._lastSnapHtml = afterHtml;
     window._lastSnapSel = afterSel;
@@ -1440,8 +1652,7 @@ function applyBlockStyle(tag) {
   const skipTags = { UL:1, OL:1, TABLE:1, HR:1 };
   const styleableTags = { P:1, DIV:1, H1:1, H2:1, H3:1, H4:1, H5:1, H6:1, BLOCKQUOTE:1 };
 
-  _syncPendingTypingSnapshot();
-  const beforeHtml = ed.innerHTML;
+  const beforeHtml = _syncPendingTypingSnapshot();
   const beforeSel = _captureSelectionPath(ed);
   let eligibleCount = 0;
   let changed = false;
@@ -1722,42 +1933,39 @@ function sanitizePasted(root) {
 (function setupEditor() {
   const ed = document.getElementById('editor');
   _resetUndoTimeline(ed.innerHTML);
-  ed.addEventListener('beforeinput', function() {
+  ed.addEventListener('beforeinput', function(e) {
     if (window._inUndoRedo || window._inBatchEdit || window._inExecCmd)
       return;
-    if (ed.innerHTML === window._lastSnapHtml)
-      window._lastSnapSel = _captureSelectionPath(ed);
+    const itype = (e && e.inputType) ? e.inputType : 'insertText';
+    const run = window._typingRun;
+    // A different kind of edit, or a pause, starts a new undo step. The page
+    // still holds the pre-input state here, which is the boundary we want.
+    if (run && (run.type !== itype || (Date.now() - run.ts) >= _TYPING_IDLE_MS))
+      _flushTypingRun();
+    if (!window._typingRun)
+      window._typingRun = { type: itype, ts: Date.now(), beforeSel: _captureSelectionPath(ed), timer: 0 };
+    window._beforeInputSeen = true;
   });
   const onUserInput = function(e) {
     if (window._inUndoRedo || window._inBatchEdit || window._inExecCmd) {
       bumpRevision(true);
       return;
     }
-    const curHtml = ed.innerHTML;
-    if (curHtml !== window._lastSnapHtml) {
-      const now = Date.now();
-      const itype = (e && e.inputType) ? e.inputType : 'insertText';
-      const curSel = _captureSelectionPath(ed);
-      const cur = (window._undoIdx > 0 && window._undoIdx < window._undoStates.length)
-        ? window._undoStates[window._undoIdx] : null;
-      if (cur && cur.typing && cur.inputType === itype && (now - cur.ts) < 750) {
-        _truncateRedoStates();
-        const nb = curHtml.length * 2;
-        window._undoBytes += (nb - cur.bytes);
-        cur.html = curHtml;
-        cur.bytes = nb;
-        cur.sel = curSel;
-        cur.ts = now;
-        _trimUndoTimeline();
-      } else {
-        _pushSnapshotUndo(window._lastSnapHtml, curHtml, window._lastSnapSel, curSel, {
-          typing: true,
-          inputType: itype,
-          ts: now
-        });
-      }
-      window._lastSnapHtml = curHtml;
-      window._lastSnapSel = curSel;
+    const itype = (e && e.inputType) ? e.inputType : 'insertText';
+    const seen = !!window._beforeInputSeen;
+    window._beforeInputSeen = false;
+    let run = window._typingRun;
+    if (!run) {
+      run = window._typingRun = { type: itype, ts: Date.now(), beforeSel: window._lastSnapSel, timer: 0 };
+    }
+    run.ts = Date.now();
+    if (run.timer) clearTimeout(run.timer);
+    if (seen) {
+      run.timer = setTimeout(_flushTypingRun, _TYPING_IDLE_MS);
+    } else {
+      // No beforeinput (script-driven edit): there is no later chance to see
+      // the pre-edit page, so record this step now, as 2.1.0 did.
+      _flushTypingRun(true);
     }
     bumpRevision(true);
   };
@@ -1766,7 +1974,7 @@ function sanitizePasted(root) {
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const k = (e.key || '').toLowerCase();
       if (k === 'z' && !e.shiftKey) {
-        if (window._undoIdx > 0 || ed.innerHTML !== window._lastSnapHtml) {
+        if (window._undoIdx > 0 || window._typingRun || ed.innerHTML !== window._lastSnapHtml) {
           e.preventDefault();
           execCommand('undo');
         }
@@ -1823,6 +2031,7 @@ function sanitizePasted(root) {
   const handleCheckboxToggle = function(e) {
     if (!e.target || !e.target.matches || !e.target.matches('input[type=checkbox]'))
       return;
+    _flushTypingRun();
     syncTaskState(e.target);
     window._inBatchEdit = true;
     window._lastSnapHtml = ed.innerHTML;
