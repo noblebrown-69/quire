@@ -81,7 +81,7 @@
 namespace {
 
 #ifndef QUIRE_VERSION
-#define QUIRE_VERSION "0.3.33"
+#define QUIRE_VERSION "0.3.34"
 #endif
 // Follows the CMake project version (informational only; nothing reads it back from quire.json).
 const QString kQuireVersion = QStringLiteral(QUIRE_VERSION);

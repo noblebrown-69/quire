@@ -1,0 +1,14 @@
+{
+    "author": "Noble Brown",
+    "created": "2026-08-23T12:10:47",
+    "exclude": [],
+    "order": [
+        "Front Matter",
+        "Chapter 1",
+        "Chapter 1/Scene 1.html",
+        "Chapter 1/Scene 2.html",
+        "Front Matter/Title Page.html"
+    ],
+    "quire": "0.3.30",
+    "title": "Entity Test"
+}

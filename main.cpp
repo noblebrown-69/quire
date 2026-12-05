@@ -1,5 +1,5 @@
 #ifndef QUIRE_VERSION
-#define QUIRE_VERSION "0.3.33"
+#define QUIRE_VERSION "0.3.34"
 #endif
 #include <QApplication>
 #include <QCoreApplication>
@@ -242,6 +242,13 @@ static void applyLiteWebEngineFlags(int argc, char *argv[])
 
 int main(int argc, char *argv[])
 {
+    // --version: print and exit before any GUI, display or WebEngine setup.
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--version") == 0) {
+            std::fprintf(stdout, "Quire %s\n", QUIRE_VERSION);
+            return 0;
+        }
+    }
     applyLiteWebEngineFlags(argc, argv);
     bool listen = false;
     bool importScriv = false;
@@ -253,7 +260,7 @@ int main(int argc, char *argv[])
     QByteArray printProofDir;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::fprintf(stdout, "Usage: Quire [--listen] [--compile DIR] [--print-proof DIR] [--import-scriv IN.scriv OUT.qr]\n");
+            std::fprintf(stdout, "Usage: Quire [--version] [--listen] [--compile DIR] [--print-proof DIR] [--import-scriv IN.scriv OUT.qr]\n");
             std::fprintf(stdout, "  --listen   load editor, compile Kindle DOCX fixture, print health, quit\n");
             std::fprintf(stdout, "  --compile DIR   open DIR, compileToDisk, print epub/xhtml/heading1, quit\n");
             std::fprintf(stdout, "  --print-proof DIR   open DIR, build lean print HTML + PDF proof, quit\n");
