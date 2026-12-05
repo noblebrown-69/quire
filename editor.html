@@ -210,8 +210,30 @@ const _TYPING_IDLE_MS = 750;                    // a typing run ends after this 
 window._inUndoRedo = false;
 window._inBatchEdit = false;
 window._inExecCmd = false;
-window._lastSnapHtml = '';
+// _lastSnapHtml is the page as of the last undo-timeline sync. Assigning it
+// declares "the page matches this string now", which also resets the
+// MutationObserver bookkeeping below, so _domIsClean() can say - without
+// serializing - whether the page has changed since.
+let _snapHtmlValue = '';
+let _domTouched = false;
+let _domObserver = null;
+Object.defineProperty(window, '_lastSnapHtml', {
+  configurable: true,
+  get: function() { return _snapHtmlValue; },
+  set: function(v) {
+    _snapHtmlValue = v;
+    _domTouched = false;
+    if (_domObserver) _domObserver.takeRecords();
+  }
+});
 window._lastSnapSel = null;
+function _domIsClean() {
+  if (_domObserver && _domObserver.takeRecords().length) _domTouched = true;
+  return !_domTouched;
+}
+function _currentHtml(ed) {
+  return _domIsClean() ? _snapHtmlValue : ed.innerHTML;
+}
 
 const _BLOCK_TAGS = {
   P:1, DIV:1, H1:1, H2:1, H3:1, H4:1, H5:1, H6:1,
@@ -525,37 +547,18 @@ function _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel, meta) {
 // Typing is snapshotted lazily: a keystroke only marks the run as pending; the
 // page is serialized once when the run ends (idle, a different kind of edit,
 // or any other command), instead of twice per key.
-function _flushTypingRun(amend) {
+function _flushTypingRun() {
   const run = window._typingRun;
   if (!run) return null;
   if (run.timer) clearTimeout(run.timer);
   window._typingRun = null;
   const ed = document.getElementById('editor');
   if (!ed) return null;
-  const cur = ed.innerHTML;
+  const cur = _currentHtml(ed);
   if (cur !== window._lastSnapHtml) {
     const curSel = _captureSelectionPath(ed);
-    const last = window._undoStates[window._undoIdx];
-    if (amend && last && last.patch && last.typing && last.inputType === run.type
-        && window._undoIdx === window._undoStates.length - 1
-        && window._undoCurHtml === window._lastSnapHtml
-        && (run.ts - last.ts) < _TYPING_IDLE_MS) {
-      // Same kind of edit straight after the last one: grow that step.
-      const prev = _applyPatchReverse(window._undoCurHtml, last.patch);
-      window._undoBytes -= last.bytes;
-      last.patch = _diffHtml(prev, cur);
-      last.bytes = _patchBytes(last.patch);
-      window._undoBytes += last.bytes;
-      last.sel = curSel;
-      last.ts = run.ts;
-      window._undoCurHtml = cur;
-      _trimUndoTimeline();
-      window._lastSnapHtml = cur;
-      window._lastSnapSel = curSel;
-      return cur;
-    }
     _pushSnapshotUndo(window._lastSnapHtml, cur, run.beforeSel || window._lastSnapSel, curSel, {
-      typing: true,
+      typing: !run.step,
       inputType: run.type,
       ts: run.ts
     });
@@ -565,12 +568,34 @@ function _flushTypingRun(amend) {
   return cur;
 }
 
+// A scripted edit (toolbar command, font size, ...) is one undo step of its own.
+// The page before it is already known (_lastSnapHtml), so nothing is serialized
+// here; the step is closed lazily like a typing run (idle, next edit, undo, save).
+function _openStep(type, beforeSel) {
+  _truncateRedoStates();
+  const run = { type: 'step:' + type, ts: Date.now(), beforeSel: beforeSel, timer: 0, step: true };
+  run.timer = setTimeout(_flushTypingRun, _TYPING_IDLE_MS);
+  window._typingRun = run;
+}
+
+function _scriptStep(type, fn) {
+  const ed = document.getElementById('editor');
+  if (!ed) { fn(); return; }
+  _syncPendingTypingSnapshot();
+  const beforeSel = _captureSelectionPath(ed);
+  window._inExecCmd = true;
+  try { fn(); } finally { window._inExecCmd = false; }
+  if (!_domIsClean()) _openStep(type, beforeSel);
+  bumpRevision(true);
+  window._selRev++;
+}
+
 // Bring the timeline up to date with the page; returns the page HTML.
 function _syncPendingTypingSnapshot() {
   const ed = document.getElementById('editor');
   if (!ed) return '';
   const flushed = _flushTypingRun();
-  const cur = (flushed !== null) ? flushed : ed.innerHTML;
+  const cur = (flushed !== null) ? flushed : _currentHtml(ed);
   if (cur !== window._lastSnapHtml) {
     const curSel = _captureSelectionPath(ed);
     _pushSnapshotUndo(window._lastSnapHtml, cur, window._lastSnapSel, curSel);
@@ -1116,7 +1141,7 @@ function execCommand(cmd, val) {
     return;
   }
   if (cmd === 'redo') {
-    if (window._typingRun || (ed && ed.innerHTML !== window._lastSnapHtml)) {
+    if (window._typingRun || (ed && !_domIsClean())) {
       // New edits since the last step: they already discarded the redo branch.
       _syncPendingTypingSnapshot();
     }
@@ -1135,23 +1160,7 @@ function execCommand(cmd, val) {
     window._selRev++;
     return;
   }
-  const beforeHtml = ed ? _syncPendingTypingSnapshot() : '';
-  const beforeSel = _captureSelectionPath(ed);
-  window._inExecCmd = true;
-  document.execCommand(cmd, false, val);
-  window._inExecCmd = false;
-  if (ed) {
-    const afterHtml = ed.innerHTML;
-    const afterSel = _captureSelectionPath(ed);
-    if (afterHtml !== beforeHtml) {
-      window._inBatchEdit = true;
-      _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
-      window._lastSnapHtml = afterHtml;
-      window._lastSnapSel = afterSel;
-      window._inBatchEdit = false;
-    }
-  }
-  bumpRevision(true);
+  _scriptStep(cmd, function() { document.execCommand(cmd, false, val); });
 }
 function markClean() {
   window.monasteryDirty = false;
@@ -1500,20 +1509,35 @@ function topSelectionTargets() {
   const range = sel.getRangeAt(0);
   if (range.collapsed)
     return [containingBlock(range.startContainer)];
+  // The outermost elements the range touches are exactly the editor's top-level
+  // element children that intersect it. range.intersectsNode costs O(siblings) per
+  // call, so testing every child was quadratic (80+ ms on a 3 MB book, seconds on
+  // Select All). Instead find the first and last top-level node the range reaches
+  // by walking up from its ends, and take the elements in between.
+  const nodes = editor.childNodes;
+  const topIndex = function(node, offset, isEnd) {
+    if (node === editor) return isEnd ? offset - 1 : offset;
+    let n = node;
+    while (n && n.parentNode !== editor) n = n.parentNode;
+    return n ? Array.prototype.indexOf.call(nodes, n) : -1;
+  };
+  const first = topIndex(range.startContainer, range.startOffset, false);
+  const last = topIndex(range.endContainer, range.endOffset, true);
   const hits = [];
-  const all = editor.querySelectorAll('*');
-  for (let i = 0; i < all.length; i++) {
-    const el = all[i];
+  if (first >= 0 && last >= first) {
+    for (let i = first; i <= last && i < nodes.length; i++) {
+      if (nodes[i].nodeType === 1) hits.push(nodes[i]);
+    }
+    return hits;
+  }
+  const kids = editor.children;
+  for (let i = 0; i < kids.length; i++) {
     try {
-      if (range.intersectsNode(el))
-        hits.push(el);
+      if (range.intersectsNode(kids[i]))
+        hits.push(kids[i]);
     } catch (e) {}
   }
-  return hits.filter(function(el) {
-    return !hits.some(function(other) {
-      return other !== el && other.contains(el);
-    });
-  });
+  return hits;
 }
 
 function convertFontSizeMarkers(pt) {
@@ -1527,7 +1551,7 @@ function convertFontSizeMarkers(pt) {
     if (fontEl.parentNode)
       fontEl.parentNode.replaceChild(span, fontEl);
   });
-  editor.querySelectorAll('span, font').forEach(function(el) {
+  editor.querySelectorAll('font, span[style*="large"], span[size]').forEach(function(el) {
     const inline = el.style ? el.style.fontSize : '';
     const attr = el.getAttribute('size');
     if (isFontSizeMarker(inline) || isFontSizeMarker(attr)) {
@@ -1563,20 +1587,20 @@ function applyInlineToSelection(prop, value) {
 }
 
 function applyFontSize(pt) {
-  document.execCommand('styleWithCSS', false, true);
-  document.execCommand('fontSize', false, '7');
-  convertFontSizeMarkers(pt);
-  applyInlineToSelection('fontSize', pt + 'pt');
-  bumpRevision(true);
-  window._selRev++;
+  _scriptStep('fontSize', function() {
+    document.execCommand('styleWithCSS', false, true);
+    document.execCommand('fontSize', false, '7');
+    convertFontSizeMarkers(pt);
+    applyInlineToSelection('fontSize', pt + 'pt');
+  });
 }
 
 function applyFontFamily(name) {
-  document.execCommand('styleWithCSS', false, true);
-  document.execCommand('fontName', false, name);
-  applyInlineToSelection('fontFamily', name);
-  bumpRevision(true);
-  window._selRev++;
+  _scriptStep('fontName', function() {
+    document.execCommand('styleWithCSS', false, true);
+    document.execCommand('fontName', false, name);
+    applyInlineToSelection('fontFamily', name);
+  });
 }
 
 function _nodeInList(node, editor) {
@@ -1932,6 +1956,8 @@ function sanitizePasted(root) {
 
 (function setupEditor() {
   const ed = document.getElementById('editor');
+  _domObserver = new MutationObserver(function() { _domTouched = true; });
+  _domObserver.observe(ed, { subtree: true, childList: true, attributes: true, characterData: true });
   _resetUndoTimeline(ed.innerHTML);
   ed.addEventListener('beforeinput', function(e) {
     if (window._inUndoRedo || window._inBatchEdit || window._inExecCmd)
@@ -1944,7 +1970,6 @@ function sanitizePasted(root) {
       _flushTypingRun();
     if (!window._typingRun)
       window._typingRun = { type: itype, ts: Date.now(), beforeSel: _captureSelectionPath(ed), timer: 0 };
-    window._beforeInputSeen = true;
   });
   const onUserInput = function(e) {
     if (window._inUndoRedo || window._inBatchEdit || window._inExecCmd) {
@@ -1952,21 +1977,15 @@ function sanitizePasted(root) {
       return;
     }
     const itype = (e && e.inputType) ? e.inputType : 'insertText';
-    const seen = !!window._beforeInputSeen;
-    window._beforeInputSeen = false;
     let run = window._typingRun;
     if (!run) {
       run = window._typingRun = { type: itype, ts: Date.now(), beforeSel: window._lastSnapSel, timer: 0 };
     }
     run.ts = Date.now();
     if (run.timer) clearTimeout(run.timer);
-    if (seen) {
-      run.timer = setTimeout(_flushTypingRun, _TYPING_IDLE_MS);
-    } else {
-      // No beforeinput (script-driven edit): there is no later chance to see
-      // the pre-edit page, so record this step now, as 2.1.0 did.
-      _flushTypingRun(true);
-    }
+    // Edits that never fired beforeinput (execCommand, dispatched events) join the
+    // open run, or open one whose "before" is the last synced page.
+    run.timer = setTimeout(_flushTypingRun, _TYPING_IDLE_MS);
     bumpRevision(true);
   };
   ed.addEventListener('input', onUserInput);
@@ -1974,7 +1993,7 @@ function sanitizePasted(root) {
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const k = (e.key || '').toLowerCase();
       if (k === 'z' && !e.shiftKey) {
-        if (window._undoIdx > 0 || window._typingRun || ed.innerHTML !== window._lastSnapHtml) {
+        if (window._undoIdx > 0 || window._typingRun || !_domIsClean()) {
           e.preventDefault();
           execCommand('undo');
         }
@@ -2031,10 +2050,16 @@ function sanitizePasted(root) {
   const handleCheckboxToggle = function(e) {
     if (!e.target || !e.target.matches || !e.target.matches('input[type=checkbox]'))
       return;
-    _flushTypingRun();
+    // A tick is its own undo step: close any typing run, tick, record the change.
+    const beforeHtml = _syncPendingTypingSnapshot();
+    const beforeSel = _captureSelectionPath(ed);
     syncTaskState(e.target);
     window._inBatchEdit = true;
-    window._lastSnapHtml = ed.innerHTML;
+    const afterHtml = ed.innerHTML;
+    const afterSel = _captureSelectionPath(ed);
+    _pushSnapshotUndo(beforeHtml, afterHtml, beforeSel, afterSel);
+    window._lastSnapHtml = afterHtml;
+    window._lastSnapSel = afterSel;
     bumpRevision(true);
     window._inBatchEdit = false;
   };
