@@ -1,6 +1,21 @@
 --- a/DocumentIo.cpp
 +++ b/DocumentIo.cpp
-@@ -43,7 +43,7 @@
+@@ -16,9 +16,14 @@
+ #include <cerrno>
+ #include <cstdio>
+ #include <cstring>
++#ifdef Q_OS_WIN
++#include <io.h>
++#include <qt_windows.h>
++#else
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#endif
+ 
+ #include <minizip/unzip.h>
+ #include <minizip/zip.h>
+@@ -43,7 +48,7 @@
  };
  
  struct Block {
@@ -9,7 +24,7 @@
      Type type = Paragraph;
      QVector<InlineRun> runs;
      QVector<TableRow> rows;
-@@ -422,7 +422,7 @@
+@@ -422,7 +427,7 @@
  {
      flushRun(runs, buf, st);
      tidyRuns(runs);
@@ -18,7 +33,7 @@
          return;
      Block b;
      b.type = type;
-@@ -725,6 +725,155 @@
+@@ -725,6 +730,155 @@
      return blocks;
  }
  
@@ -174,7 +189,7 @@
  QString blocksToHtml(const QVector<Block> &blocks)
  {
      QString out;
-@@ -1010,6 +1159,106 @@
+@@ -1010,6 +1164,106 @@
             + body + QStringLiteral("</w:body></w:document>");
  }
  
@@ -281,7 +296,7 @@
  const char *kContentTypes =
      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
      "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
-@@ -1082,6 +1331,97 @@
+@@ -1082,6 +1336,97 @@
      "<w:name w:val=\"Default Paragraph Font\"/><w:semiHidden/><w:unhideWhenUsed/>"
      "</w:style>"
      "</w:styles>";
@@ -379,7 +394,49 @@
  bool addZipEntry(zipFile zf, const char *name, const QByteArray &data)
  {
      zip_fileinfo zi;
-@@ -1699,6 +2039,110 @@
+@@ -1148,6 +1493,10 @@
+ 
+ void warnFsyncParentDir(const QString &filePath)
+ {
++#ifdef Q_OS_WIN
++    // NTFS journals the rename itself; there is no directory fsync on Windows.
++    Q_UNUSED(filePath);
++#else
+     const QString dirPath = QFileInfo(filePath).absolutePath();
+     const QByteArray dirLocal = QFile::encodeName(dirPath);
+     const int dfd = ::open(dirLocal.constData(), O_RDONLY | O_DIRECTORY);
+@@ -1163,6 +1512,7 @@
+         std::fprintf(stderr, "warning: directory fsync failed for %s: %s\n",
+                      dirLocal.constData(), std::strerror(savedErr));
+     }
++#endif
+ }
+ 
+ bool writeUtf8File(const QString &path, const QByteArray &data, QString *error)
+@@ -1176,9 +1526,11 @@
+             *error = QStringLiteral("Destination file is read-only: ") + targetPath;
+         return false;
+     }
++#ifndef Q_OS_WIN
+     const QByteArray dstLocal = QFile::encodeName(targetPath);
+     struct stat origStat {};
+     const bool hadOrig = (::stat(dstLocal.constData(), &origStat) == 0);
++#endif
+ 
+     QSaveFile f(targetPath);
+     f.setDirectWriteFallback(false);
+@@ -1199,8 +1551,10 @@
+             *error = QStringLiteral("Could not commit atomic save for ") + targetPath + QStringLiteral(": ") + f.errorString();
+         return false;
+     }
++#ifndef Q_OS_WIN
+     if (hadOrig)
+         ::chmod(dstLocal.constData(), origStat.st_mode & 07777);
++#endif
+     warnFsyncParentDir(targetPath);
+     return true;
+ }
+@@ -1699,6 +2053,141 @@
      return true;
  }
  
@@ -410,8 +467,10 @@
 +    const QByteArray tmpLocal = QFile::encodeName(tmpPath);
 +    const QByteArray dstLocal = QFile::encodeName(targetPath);
 +
++#ifndef Q_OS_WIN
 +    struct stat origStat {};
 +    const bool hadOrig = (::stat(dstLocal.constData(), &origStat) == 0);
++#endif
 +
 +    zipFile zf = zipOpen(tmpLocal.constData(), APPEND_STATUS_CREATE);
 +    if (!zf) {
@@ -433,6 +492,20 @@
 +        return false;
 +    }
 +
++#ifdef Q_OS_WIN
++    // Windows: flush the temp file to disk with _commit() (the CRT's fsync).
++    {
++        QFile tf(tmpPath);
++        if (!tf.open(QIODevice::ReadWrite) || ::_commit(tf.handle()) != 0) {
++            const QString why = tf.errorString();
++            tf.close();
++            QFile::remove(tmpPath);
++            if (error)
++                *error = QStringLiteral("Could not flush temp docx: ") + why;
++            return false;
++        }
++    }
++#else
 +    if (hadOrig) {
 +        if (::chmod(tmpLocal.constData(), origStat.st_mode & 07777) != 0) {
 +            const int savedErr = errno;
@@ -464,6 +537,7 @@
 +                     + QString::fromLocal8Bit(std::strerror(fsyncErr));
 +        return false;
 +    }
++#endif
 +
 +    QString health;
 +    if (!DocumentIo::docxLooksHealthy(tmpPath, &health)) {
@@ -473,6 +547,19 @@
 +        return false;
 +    }
 +
++#ifdef Q_OS_WIN
++    // Atomic replace on NTFS; WRITE_THROUGH waits until the move is on disk.
++    if (!::MoveFileExW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(tmpPath).utf16()),
++                       reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(targetPath).utf16()),
++                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
++        const unsigned long winErr = ::GetLastError();
++        QFile::remove(tmpPath);
++        if (error)
++            *error = QStringLiteral("Could not atomically replace docx: ") + targetPath
++                     + QStringLiteral(": Windows error ") + QString::number(winErr);
++        return false;
++    }
++#else
 +    if (::rename(tmpLocal.constData(), dstLocal.constData()) != 0) {
 +        const int savedErr = errno;
 +        QFile::remove(tmpPath);
@@ -481,6 +568,7 @@
 +                     + QStringLiteral(": ") + QString::fromLocal8Bit(std::strerror(savedErr));
 +        return false;
 +    }
++#endif
 +
 +    warnFsyncParentDir(targetPath);
 +    return true;
@@ -490,7 +578,7 @@
  } // namespace
  
  QString DocumentIo::detectFormatName(const QString &path)
-@@ -1863,105 +2307,17 @@
+@@ -1863,105 +2352,17 @@
  bool DocumentIo::htmlToDocx(const QString &path, const QString &html, QString *error)
  {
      const QVector<Block> blocks = parseHtmlBlocks(html);
