@@ -82,7 +82,7 @@
    ::selection {
      background: var(--selection-bg);
      color: var(--selection-fg);
-@@ -392,6 +451,120 @@
+@@ -599,6 +658,120 @@
    }
  }
  
@@ -203,7 +203,7 @@
  function setContent(html) {
    window._loading = true;
    const ed = document.getElementById('editor');
-@@ -400,6 +573,7 @@
+@@ -607,6 +780,7 @@
      box.checked = box.checked || box.hasAttribute('checked');
      syncTaskState(box);
    });
@@ -211,7 +211,7 @@
    window.monasteryDirty = false;
    window._loading = false;
    _resetUndoTimeline(ed.innerHTML);
-@@ -1604,6 +1778,46 @@
+@@ -1831,6 +2005,46 @@
        }
      }
    });

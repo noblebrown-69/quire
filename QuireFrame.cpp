@@ -71,6 +71,7 @@
 #include <QSizeF>
 #include <QMarginsF>
 #include <QProcess>
+#include <QWebEngineView>
 #include <QTemporaryFile>
 #include <QTemporaryDir>
 #include <QSignalBlocker>
@@ -81,7 +82,7 @@
 namespace {
 
 #ifndef QUIRE_VERSION
-#define QUIRE_VERSION "0.3.35"
+#define QUIRE_VERSION "0.3.36"
 #endif
 // Follows the CMake project version (informational only; nothing reads it back from quire.json).
 const QString kQuireVersion = QStringLiteral(QUIRE_VERSION);
@@ -587,6 +588,22 @@ QPageLayout pageLayoutFromPrinter(const QPrinter &printer)
 {
     const QPageLayout layout = printer.pageLayout();
     return layout.isValid() ? layout : defaultPrintPageLayout();
+}
+
+// Zip listing/extraction for the --compile and --listen checks. Linux uses unzip; Windows has
+// no unzip, so the same two calls map onto the bsdtar (tar.exe) that ships with Windows 10/11.
+void startUnzip(QProcess &p, const QStringList &args)
+{
+#ifdef Q_OS_WIN
+    if (args.size() == 3 && args.at(0) == QLatin1String("-Z"))
+        p.start(QStringLiteral("tar"), {QStringLiteral("-tf"), args.at(2)});
+    else if (args.size() == 3 && args.at(0) == QLatin1String("-p"))
+        p.start(QStringLiteral("tar"), {QStringLiteral("-xOf"), args.at(1), args.at(2)});
+    else
+        p.start(QStringLiteral("unzip"), args);
+#else
+    p.start(QStringLiteral("unzip"), args);
+#endif
 }
 
 QStringList cupsLpArgv(const QString &printerName, int copies, const QString &pdfPath)
@@ -1827,7 +1844,11 @@ void QuireFrame::createStatusBar()
 
 QString QuireFrame::defaultManuscriptsRoot() const
 {
+#ifdef Q_OS_WIN
+    const QString home = QDir::homePath();  // no $HOME on Windows
+#else
     const QString home = QFile::decodeName(qgetenv("HOME"));
+#endif
 
     // Prefer the real novels folder — never a FUSE mount or ~/.local extract-and-run sibling.
     const QStringList preferred = {
@@ -2896,18 +2917,17 @@ int QuireFrame::runHeadlessCompile(const QString &projectDir)
         xhtmlOk = true;
         bool sawXhtml = false;
         QProcess list;
-        list.start(QStringLiteral("unzip"),
-                   {QStringLiteral("-Z"), QStringLiteral("-1"), epub});
+        startUnzip(list, {QStringLiteral("-Z"), QStringLiteral("-1"), epub});
         if (!list.waitForFinished(15000) || list.exitCode() != 0)
             xhtmlOk = false;
-        const QString listing = QString::fromUtf8(list.readAllStandardOutput());
+        const QString listing = QString::fromUtf8(list.readAllStandardOutput()).remove(QLatin1Char('\r'));
         const QStringList files = listing.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
         for (const QString &f : files) {
             if (!f.startsWith(QLatin1String("OEBPS/")) || !f.endsWith(QLatin1String(".xhtml")))
                 continue;
             sawXhtml = true;
             QProcess uz;
-            uz.start(QStringLiteral("unzip"), {QStringLiteral("-p"), epub, f});
+            startUnzip(uz, {QStringLiteral("-p"), epub, f});
             if (!uz.waitForFinished(15000) || uz.exitCode() != 0) {
                 xhtmlOk = false;
                 break;
@@ -2928,8 +2948,7 @@ int QuireFrame::runHeadlessCompile(const QString &projectDir)
 
     if (QFileInfo::exists(docx)) {
         QProcess uz;
-        uz.start(QStringLiteral("unzip"),
-                 {QStringLiteral("-p"), docx, QStringLiteral("word/document.xml")});
+        startUnzip(uz, {QStringLiteral("-p"), docx, QStringLiteral("word/document.xml")});
         uz.waitForFinished(8000);
         const QString xml = QString::fromUtf8(uz.readAllStandardOutput());
         h1 = xml.count(QStringLiteral("w:pStyle w:val=\"Heading1\""));
@@ -2950,10 +2969,9 @@ int QuireFrame::runHeadlessCompile(const QString &projectDir)
     bool gelasioEmbed = false;
     if (epubOk) {
         QProcess list;
-        list.start(QStringLiteral("unzip"),
-                   {QStringLiteral("-Z"), QStringLiteral("-1"), epub});
+        startUnzip(list, {QStringLiteral("-Z"), QStringLiteral("-1"), epub});
         if (list.waitForFinished(15000) && list.exitCode() == 0) {
-            const QString listing = QString::fromUtf8(list.readAllStandardOutput());
+            const QString listing = QString::fromUtf8(list.readAllStandardOutput()).remove(QLatin1Char('\r'));
             gelasioEmbed =
                 listing.contains(QLatin1String("OEBPS/fonts/Gelasio-Regular.ttf"))
                 && listing.contains(QLatin1String("OEBPS/fonts/Gelasio-Italic.ttf"))
@@ -3112,7 +3130,7 @@ void QuireFrame::runListenProof()
         std::fprintf(stdout, "default-root-novels: %s\n", novelsRoot ? "ok" : "fallback");
     }
 
-    const QString suffixParent = QStringLiteral("/tmp/quire-suffix-proof-%1")
+    const QString suffixParent = (QDir::tempPath() + QStringLiteral("/quire-suffix-proof-%1"))
                                      .arg(QCoreApplication::applicationPid());
     QDir(suffixParent).removeRecursively();
     const QString suffixTitle = projectTitleFromInput(QStringLiteral("Snowflake"));
@@ -3129,7 +3147,7 @@ void QuireFrame::runListenProof()
                  suffixOk ? "ok" : "fail");
     std::fflush(stdout);
 
-    const QString root = QStringLiteral("/tmp/quire-listen-%1")
+    const QString root = (QDir::tempPath() + QStringLiteral("/quire-listen-%1"))
                              .arg(QCoreApplication::applicationPid());
     QDir(root).removeRecursively();
     if (!createProjectAt(root, QStringLiteral("Listen Novel"), QStringLiteral("Noble Brown"))) {
@@ -3172,8 +3190,7 @@ void QuireFrame::runListenProof()
     int h2 = 0;
     if (QFileInfo::exists(docx)) {
         QProcess uz;
-        uz.start(QStringLiteral("unzip"),
-                 {QStringLiteral("-p"), docx, QStringLiteral("word/document.xml")});
+        startUnzip(uz, {QStringLiteral("-p"), docx, QStringLiteral("word/document.xml")});
         uz.waitForFinished(5000);
         const QString xml = QString::fromUtf8(uz.readAllStandardOutput());
         h1 = xml.count(QStringLiteral("w:pStyle w:val=\"Heading1\""));
@@ -3229,8 +3246,7 @@ void QuireFrame::runListenProof()
     int h2b = 0;
     if (QFileInfo::exists(docx)) {
         QProcess uz2;
-        uz2.start(QStringLiteral("unzip"),
-                  {QStringLiteral("-p"), docx, QStringLiteral("word/document.xml")});
+        startUnzip(uz2, {QStringLiteral("-p"), docx, QStringLiteral("word/document.xml")});
         uz2.waitForFinished(5000);
         const QString xml2 = QString::fromUtf8(uz2.readAllStandardOutput());
         h1b = xml2.count(QStringLiteral("w:pStyle w:val=\"Heading1\""));
@@ -3259,8 +3275,7 @@ void QuireFrame::runListenProof()
     int h2c = 0;
     if (QFileInfo::exists(docx)) {
         QProcess uz3;
-        uz3.start(QStringLiteral("unzip"),
-                  {QStringLiteral("-p"), docx, QStringLiteral("word/document.xml")});
+        startUnzip(uz3, {QStringLiteral("-p"), docx, QStringLiteral("word/document.xml")});
         uz3.waitForFinished(5000);
         const QString xml3 = QString::fromUtf8(uz3.readAllStandardOutput());
         h1c = xml3.count(QStringLiteral("w:pStyle w:val=\"Heading1\""));
@@ -4140,11 +4155,10 @@ void QuireFrame::beginScopedPrint(const QString &html, const QPageLayout &layout
     connect(page, &QWebEnginePage::pdfPrintingFinished,
             this, &QuireFrame::onPdfPrintingFinished);
 
-    Q_UNUSED(cupsJob);
     const qint64 htmlBytes = QFileInfo(htmlPath).size();
     QMetaObject::Connection *conn = new QMetaObject::Connection;
     *conn = QObject::connect(page, &QWebEnginePage::loadFinished, this,
-                             [this, page, layout, outputPdf, conn, htmlPath, htmlBytes](bool ok) {
+                             [this, page, layout, outputPdf, conn, htmlPath, htmlBytes, cupsJob](bool ok) {
         if (conn) {
             QObject::disconnect(*conn);
             delete conn;
@@ -4171,6 +4185,35 @@ void QuireFrame::beginScopedPrint(const QString &html, const QPageLayout &layout
             m_pendingLpCopies = 1;
             return;
         }
+#ifdef Q_OS_WIN
+        if (cupsJob && m_winPrinter) {
+            // QWebEnginePage::print(QPrinter*) arrives in Qt 6.5; on 6.4 print through a
+            // never-shown view wrapped around the staged page.
+            auto *view = new QWebEngineView(this);
+            view->setPage(page);
+            connect(view, &QWebEngineView::printFinished, this, [this, page, view](bool done) {
+                view->deleteLater();
+                if (page == m_printPage) {
+                    m_printPage = nullptr;
+                    page->deleteLater();
+                }
+                if (m_printHtmlDir) {
+                    delete m_printHtmlDir;
+                    m_printHtmlDir = nullptr;
+                }
+                m_winPrinter.reset();
+                if (done) {
+                    statusBar()->showMessage(QStringLiteral("Sent to printer"));
+                } else {
+                    statusBar()->showMessage(QStringLiteral("Print failed"));
+                    QMessageBox::warning(this, QStringLiteral("Print Failed"),
+                                         QStringLiteral("Could not print the document."));
+                }
+            });
+            view->print(m_winPrinter.get());
+            return;
+        }
+#endif
         page->printToPdf(outputPdf, layout);
     });
 
@@ -4182,7 +4225,8 @@ void QuireFrame::onPrint()
     if (!m_editor || !m_editor->webView() || !m_editor->webView()->page())
         return;
 
-    QPrinter printer(QPrinter::HighResolution);
+    auto printerOwner = std::make_shared<QPrinter>(QPrinter::HighResolution);
+    QPrinter &printer = *printerOwner;
     const QString defName = QPrinterInfo::defaultPrinterName();
     if (!defName.isEmpty())
         printer.setPrinterName(defName);
@@ -4223,6 +4267,14 @@ void QuireFrame::onPrint()
         return;
     }
 
+#ifdef Q_OS_WIN
+    // Windows has no CUPS/lp: print the staged page straight to the chosen printer.
+    m_winPrinter = printerOwner;
+    beginScopedPrint(html, layout, QString(), true);
+    statusPrinting();
+    return;
+#endif
+
     if (m_printTemp) {
         m_printTemp->deleteLater();
         m_printTemp = nullptr;
@@ -4250,7 +4302,8 @@ void QuireFrame::onPrintCurrentScene()
     if (!m_editor || !m_editor->webView() || !m_editor->webView()->page())
         return;
 
-    QPrinter printer(QPrinter::HighResolution);
+    auto printerOwner = std::make_shared<QPrinter>(QPrinter::HighResolution);
+    QPrinter &printer = *printerOwner;
     const QString defName = QPrinterInfo::defaultPrinterName();
     if (!defName.isEmpty())
         printer.setPrinterName(defName);
@@ -4283,6 +4336,27 @@ void QuireFrame::onPrintCurrentScene()
         statusBar()->showMessage(QStringLiteral("Printing %1 to file…").arg(scopeLabel));
         return;
     }
+
+#ifdef Q_OS_WIN
+    {
+        QWebEngineView *view = m_editor->webView();
+        auto conn = std::make_shared<QMetaObject::Connection>();
+        *conn = connect(view, &QWebEngineView::printFinished, this,
+                        [this, printerOwner, conn](bool ok) {
+            QObject::disconnect(*conn);
+            if (ok) {
+                statusBar()->showMessage(QStringLiteral("Sent to printer"));
+            } else {
+                statusBar()->showMessage(QStringLiteral("Print failed"));
+                QMessageBox::warning(this, QStringLiteral("Print Failed"),
+                                     QStringLiteral("Could not print the scene."));
+            }
+        });
+        view->print(printerOwner.get());
+        statusPrinting();
+        return;
+    }
+#endif
 
     if (m_printTemp) {
         m_printTemp->deleteLater();

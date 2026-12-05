@@ -16,9 +16,14 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#ifdef Q_OS_WIN
+#include <io.h>
+#include <qt_windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <minizip/unzip.h>
 #include <minizip/zip.h>
@@ -1488,6 +1493,10 @@ bool resolveSaveTarget(const QString &path, QString *outTarget, QString *error)
 
 void warnFsyncParentDir(const QString &filePath)
 {
+#ifdef Q_OS_WIN
+    // NTFS journals the rename itself; there is no directory fsync on Windows.
+    Q_UNUSED(filePath);
+#else
     const QString dirPath = QFileInfo(filePath).absolutePath();
     const QByteArray dirLocal = QFile::encodeName(dirPath);
     const int dfd = ::open(dirLocal.constData(), O_RDONLY | O_DIRECTORY);
@@ -1503,6 +1512,7 @@ void warnFsyncParentDir(const QString &filePath)
         std::fprintf(stderr, "warning: directory fsync failed for %s: %s\n",
                      dirLocal.constData(), std::strerror(savedErr));
     }
+#endif
 }
 
 bool writeUtf8File(const QString &path, const QByteArray &data, QString *error)
@@ -1516,9 +1526,11 @@ bool writeUtf8File(const QString &path, const QByteArray &data, QString *error)
             *error = QStringLiteral("Destination file is read-only: ") + targetPath;
         return false;
     }
+#ifndef Q_OS_WIN
     const QByteArray dstLocal = QFile::encodeName(targetPath);
     struct stat origStat {};
     const bool hadOrig = (::stat(dstLocal.constData(), &origStat) == 0);
+#endif
 
     QSaveFile f(targetPath);
     f.setDirectWriteFallback(false);
@@ -1539,8 +1551,10 @@ bool writeUtf8File(const QString &path, const QByteArray &data, QString *error)
             *error = QStringLiteral("Could not commit atomic save for ") + targetPath + QStringLiteral(": ") + f.errorString();
         return false;
     }
+#ifndef Q_OS_WIN
     if (hadOrig)
         ::chmod(dstLocal.constData(), origStat.st_mode & 07777);
+#endif
     warnFsyncParentDir(targetPath);
     return true;
 }
@@ -2066,8 +2080,10 @@ bool writeDocxArchive(const QString &path, const QByteArray &documentXml,
     const QByteArray tmpLocal = QFile::encodeName(tmpPath);
     const QByteArray dstLocal = QFile::encodeName(targetPath);
 
+#ifndef Q_OS_WIN
     struct stat origStat {};
     const bool hadOrig = (::stat(dstLocal.constData(), &origStat) == 0);
+#endif
 
     zipFile zf = zipOpen(tmpLocal.constData(), APPEND_STATUS_CREATE);
     if (!zf) {
@@ -2089,6 +2105,20 @@ bool writeDocxArchive(const QString &path, const QByteArray &documentXml,
         return false;
     }
 
+#ifdef Q_OS_WIN
+    // Windows: flush the temp file to disk with _commit() (the CRT's fsync).
+    {
+        QFile tf(tmpPath);
+        if (!tf.open(QIODevice::ReadWrite) || ::_commit(tf.handle()) != 0) {
+            const QString why = tf.errorString();
+            tf.close();
+            QFile::remove(tmpPath);
+            if (error)
+                *error = QStringLiteral("Could not flush temp docx: ") + why;
+            return false;
+        }
+    }
+#else
     if (hadOrig) {
         if (::chmod(tmpLocal.constData(), origStat.st_mode & 07777) != 0) {
             const int savedErr = errno;
@@ -2120,6 +2150,7 @@ bool writeDocxArchive(const QString &path, const QByteArray &documentXml,
                      + QString::fromLocal8Bit(std::strerror(fsyncErr));
         return false;
     }
+#endif
 
     QString health;
     if (!DocumentIo::docxLooksHealthy(tmpPath, &health)) {
@@ -2129,6 +2160,19 @@ bool writeDocxArchive(const QString &path, const QByteArray &documentXml,
         return false;
     }
 
+#ifdef Q_OS_WIN
+    // Atomic replace on NTFS; WRITE_THROUGH waits until the move is on disk.
+    if (!::MoveFileExW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(tmpPath).utf16()),
+                       reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(targetPath).utf16()),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const unsigned long winErr = ::GetLastError();
+        QFile::remove(tmpPath);
+        if (error)
+            *error = QStringLiteral("Could not atomically replace docx: ") + targetPath
+                     + QStringLiteral(": Windows error ") + QString::number(winErr);
+        return false;
+    }
+#else
     if (::rename(tmpLocal.constData(), dstLocal.constData()) != 0) {
         const int savedErr = errno;
         QFile::remove(tmpPath);
@@ -2137,6 +2181,7 @@ bool writeDocxArchive(const QString &path, const QByteArray &documentXml,
                      + QStringLiteral(": ") + QString::fromLocal8Bit(std::strerror(savedErr));
         return false;
     }
+#endif
 
     warnFsyncParentDir(targetPath);
     return true;

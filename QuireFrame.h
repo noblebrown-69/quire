@@ -10,6 +10,7 @@
 #include <QList>
 #include "Theme.h"
 #include <QPageLayout>
+#include <memory>
 
 class MonasteryEditor;
 class QFileSystemModel;
@@ -29,6 +30,7 @@ class QCheckBox;
 class QTemporaryFile;
 class QTemporaryDir;
 class QWebEnginePage;
+class QPrinter;
 class QToolBar;
 class QMenu;
 
@@ -235,6 +237,9 @@ private:
     QWebEnginePage *m_printPage = nullptr;
     QString m_pendingLpPdf;
     QString m_pendingLpPrinter;
+#ifdef Q_OS_WIN
+    std::shared_ptr<QPrinter> m_winPrinter;  // kept alive for the async Windows print job
+#endif
     int m_pendingLpCopies = 1;
 
     QTimer *m_autoSaveTimer = nullptr;
